@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmartScanner</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="app-body">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-mini">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 7V5a2 2 0 0 1 2-2h2"/>
+          <path d="M20 7V5a2 2 0 0 0-2-2h-2"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h2"/>
+          <path d="M20 17v2a2 2 0 0 1-2 2h-2"/>
+          <line x1="5" y1="12" x2="19" y2="12"/>
+        </svg>
+        <span>SmartScanner</span>
+      </div>
+      <span id="onlineBadge" class="pill pill-online" title="Device connection status">
+        <span class="dot"></span>
+        <span id="onlineText">Online</span>
+      </span>
+      <span id="sleepBadge" class="pill pill-neutral">Standby</span>
+    </div>
+
+    <div class="topbar-right">
+      <span id="batteryPill" class="pill pill-neutral battery-pill" title="Power and battery status">
+        <span id="batteryIcon" class="battery-icon" aria-hidden="true"></span>
+        <span id="batteryText">AC only</span>
+      </span>
+      <span id="tempPill" class="pill pill-neutral" title="CPU temperature">-- C</span>
+      <button id="toggleSidebarBtn" class="btn btn-icon" title="Show/Hide Scans Gallery">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="4" width="18" height="16" rx="2"/>
+          <line x1="15" y1="4" x2="15" y2="20"/>
+        </svg>
+        <span class="hide-md">Scans</span>
+      </button>
+      <button id="openSettingsBtn" class="btn btn-icon" title="Settings">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span class="hide-md">Settings</span>
+      </button>
+      <button id="logoutBtn" class="btn btn-icon" title="Sign Out ({{ user.username }})">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+          <polyline points="16 17 21 12 16 7"/>
+          <line x1="21" y1="12" x2="9" y2="12"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  {% if user.must_change_password %}
+  <div id="pwWarningBanner" class="banner banner-warn">
+    <span>Security notice: You are using the default password. Please change it in Settings &rarr; Users.</span>
+    <button class="btn btn-sm" id="bannerChangePwBtn">Change Now</button>
+  </div>
+  {% endif %}
+
+  <div id="alertBanner" class="banner banner-error hidden"></div>
+  <div id="autoShutdownBanner" class="banner banner-error hidden">
+    <span id="autoShutdownText">Battery critically low - safe shutdown pending.</span>
+    <button id="autoShutdownCancelBtn" class="btn btn-sm">Cancel shutdown</button>
+  </div>
+
+  <!-- Main Workspace -->
+  <div class="workspace">
+    <!-- Center Player Area (YouTube-style) -->
+    <main class="stage-column">
+      <div id="playerWrap" class="player-wrap">
+        <img id="liveStream" class="live-stream hidden" alt="Live camera stream">
+        <div id="a4Guide" class="a4-guide hidden" aria-hidden="true"><span id="a4GuideLabel" class="a4-label">A4</span></div>
+        <div id="streamOverlay" class="stream-overlay">
+          <div id="overlayIcon" class="overlay-icon">
+            <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M23 7l-7 5 7 5V7z"/>
+              <rect x="1" y="5" width="15" height="14" rx="2"/>
+            </svg>
+          </div>
+          <p id="overlayTitle">Camera is paused</p>
+          <p id="overlaySub" class="muted">Click Start Stream to begin live preview or press Capture.</p>
+        </div>
+
+        <div id="captureOverlay" class="capture-overlay hidden">
+          <div class="spinner"></div>
+          <p id="captureOverlayText">Focusing and capturing - hold the camera steady...</p>
+        </div>
+
+        <div id="shutterFlash" class="shutter-flash hidden"></div>
+        <span id="fillChip" class="fill-chip hidden"></span>
+
+        <div class="player-controls">
+          <button id="fitToggleBtn" class="player-btn" title="Fill the screen or fit the whole frame">Fill</button>
+          <button id="guideBtn" class="player-btn" title="A4 framing guide">Guide: Portrait</button>
+          <button id="playerCaptureBtn" class="player-btn player-btn-capture" title="Capture">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
+            </svg>
+          </button>
+          <button id="fullscreenBtn" class="player-btn player-btn-icon" title="Fullscreen">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="15 3 21 3 21 9"/>
+              <polyline points="9 21 3 21 3 15"/>
+              <line x1="21" y1="3" x2="14" y2="10"/>
+              <line x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Primary Control Deck -->
+      <section class="control-deck">
+        <div class="control-group">
+          <button id="streamToggleBtn" class="btn btn-secondary">Start Stream</button>
+          <label class="switch-pill" title="On: after Stop Stream the camera stays in low-power Standby and wakes on motion. Off: the camera stops completely (Deep Idle).">
+            <input type="checkbox" id="motionWakeChk">
+            <span>Motion Wake</span>
+            <b id="motionWakeState">Off</b>
+          </label>
+          <select id="motionLevelSelect" class="select hidden" title="Motion sensitivity">
+            <option value="low">Sens: Low</option>
+            <option value="medium">Sens: Medium</option>
+            <option value="high">Sens: High</option>
+          </select>
+          <select id="streamQualitySelect" class="select" title="Live stream quality">
+            <option value="360p">Stream: 360p</option>
+            <option value="480p" selected>Stream: 480p</option>
+            <option value="720p">Stream: 720p (crops view)</option>
+          </select>
+          <button id="refocusBtn" class="btn btn-secondary" title="Trigger autofocus">Autofocus</button>
+          <button id="rotateBtn" class="btn btn-secondary" title="Rotate 90 degrees">Rotate <span id="rotLabel">0</span> deg</button>
+        </div>
+
+        <div class="control-group capture-group">
+          <select id="captureQualitySelect" class="select" title="Capture resolution">
+            <option value="5MP">5MP</option>
+            <option value="8MP">8MP</option>
+            <option value="10MP" selected>10MP (A4)</option>
+            <option value="12MP">12MP</option>
+          </select>
+          <select id="captureModeSelect" class="select" title="Scan enhancement mode">
+            <option value="original">Original</option>
+            <option value="enhanced" selected>Enhanced Doc (gray)</option>
+            <option value="enhanced_color">Enhanced Color</option>
+            <option value="bw">B&amp;W Crisp</option>
+          </select>
+          <label class="checkbox-pill" title="Auto-crop paper edges and fix perspective">
+            <input type="checkbox" id="autoCropChk" checked>
+            <span>Auto-Crop</span>
+          </label>
+          <button id="captureBtn" class="btn btn-primary btn-capture">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
+            </svg>
+            <span>Capture</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Info Strip -->
+      <section class="info-strip">
+        <div class="info-item">
+          <span class="label">Last seen</span>
+          <span id="lastSeenVal">--</span>
+        </div>
+        <div class="info-item">
+          <span class="label">Viewers</span>
+          <span id="viewersVal">0</span>
+        </div>
+        <div class="info-item">
+          <span class="label">RAM Free</span>
+          <span id="ramVal">-- MB</span>
+        </div>
+        <div class="info-item">
+          <span class="label">CPU</span>
+          <span id="cpuVal">-- %</span>
+        </div>
+        <div class="info-item">
+          <span class="label">Voltage</span>
+          <span id="voltVal">OK</span>
+        </div>
+        {% if user.role == 'admin' %}
+        <button id="shutdownBtn" class="btn btn-danger btn-sm">Shutdown Pi</button>
+        {% endif %}
+      </section>
+    </main>
+
+    <!-- Collapsible Scans Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-title">
+          <h2>Scans</h2>
+          <span id="scanCount" class="badge">0</span>
+        </div>
+        <div class="sidebar-actions">
+          <button id="selectAllBtn" class="btn btn-sm btn-ghost">Select All</button>
+          <button id="deleteSelectedBtn" class="btn btn-sm btn-danger hidden">Delete (0)</button>
+          <button id="closeSidebarBtn" class="btn btn-sm btn-ghost mobile-only">Close</button>
+        </div>
+      </div>
+
+      <div class="storage-box">
+        <div class="storage-labels">
+          <span id="storageText">Storage: --</span>
+          <span id="storagePct">--%</span>
+        </div>
+        <div class="progress-track">
+          <div id="storageBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div id="galleryList" class="gallery-list">
+        <div class="empty-state">No scans yet. Capture an A4 page to see it here.</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Image Viewer (zoom / pan / rotate / navigate / delete) -->
+  <div id="previewModal" class="modal viewer hidden">
+    <div class="viewer-panel">
+      <div class="viewer-top">
+        <div class="viewer-title">
+          <h3 id="previewTitle">Scan</h3>
+          <span id="viewerCounter" class="badge">1 / 1</span>
+        </div>
+        <div class="row-gap">
+          <a id="previewDownloadBtn" class="btn btn-primary btn-sm" download>Download</a>
+          <button id="previewDeleteBtn" class="btn btn-danger btn-sm" title="Delete (Del)">Delete</button>
+          <button id="viewerCloseBtn" class="btn btn-sm" title="Close (Esc)">Close</button>
+        </div>
+      </div>
+      <div id="viewerStage" class="viewer-stage">
+        <img id="previewImg" alt="Scan preview" draggable="false">
+        <button id="viewerPrevBtn" class="viewer-nav viewer-nav-prev" title="Previous (Left arrow)" aria-label="Previous image">&#8249;</button>
+        <button id="viewerNextBtn" class="viewer-nav viewer-nav-next" title="Next (Right arrow)" aria-label="Next image">&#8250;</button>
+      </div>
+      <div class="viewer-toolbar">
+        <button id="viewerRotLeftBtn" class="btn btn-sm" title="Rotate left (Shift+R)">Rotate Left</button>
+        <button id="viewerRotRightBtn" class="btn btn-sm" title="Rotate right (R)">Rotate Right</button>
+        <span class="viewer-sep"></span>
+        <button id="viewerZoomOutBtn" class="btn btn-sm btn-icon" title="Zoom out (-)" aria-label="Zoom out">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        </button>
+        <button id="viewerFitBtn" class="btn btn-sm viewer-zoom-label" title="Fit to screen (0)">Fit</button>
+        <button id="viewerZoomInBtn" class="btn btn-sm btn-icon" title="Zoom in (+)" aria-label="Zoom in">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><line x1="8" y1="11" x2="14" y2="11"/><line x1="11" y1="8" x2="11" y2="14"/></svg>
+        </button>
+      </div>
+      <div id="previewMeta" class="preview-meta"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-backdrop" data-close="settingsModal"></div>
+    <div class="modal-content modal-md">
+      <div class="modal-header">
+        <h3>Settings</h3>
+        <button class="btn btn-sm btn-ghost" data-close="settingsModal">Close</button>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="tabSystem">Power &amp; System</button>
+        <button class="tab-btn" data-tab="tabUsers">Users</button>
+        {% if user.role == 'admin' %}
+        <button class="tab-btn" data-tab="tabScanner">Sleep &amp; Scanner</button>
+        <button class="tab-btn" data-tab="tabNetwork">Wi-Fi &amp; Tailscale</button>
+        <button class="tab-btn" data-tab="tabUpdates">Updates</button>
+        {% endif %}
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: Power & System -->
+        <div id="tabSystem" class="tab-panel active">
+          <div class="kv-grid" id="systemStatsGrid"></div>
+          <div class="card-sub">
+            <h4>Battery &amp; Power (PiSugar)</h4>
+            <div id="batteryDetailBox" class="muted">Loading power telemetry...</div>
+          </div>
+          {% if user.role == 'admin' %}
+          <div class="row-gap mt">
+            <button id="rebootBtn" class="btn btn-secondary btn-sm">Reboot Pi</button>
+            <button id="settingsShutdownBtn" class="btn btn-danger btn-sm">Shutdown Pi</button>
+          </div>
+          {% endif %}
+        </div>
+
+        <!-- Tab 2: Users -->
+        <div id="tabUsers" class="tab-panel">
+          <div class="card-sub">
+            <h4>Change My Password ({{ user.username }})</h4>
+            <form id="pwForm" class="stack-sm">
+              <input id="curPw" type="password" placeholder="Current password" required>
+              <input id="newPw" type="password" placeholder="New password (min 4 chars)" required>
+              <button type="submit" class="btn btn-primary btn-sm">Update Password</button>
+            </form>
+          </div>
+
+          {% if user.role == 'admin' %}
+          <div class="card-sub mt">
+            <h4>Manage Users (max {{ max_users }})</h4>
+            <div id="usersList" class="stack-sm"></div>
+            <form id="addUserForm" class="inline-form mt">
+              <input id="newUserName" type="text" placeholder="Username" required>
+              <input id="newUserPass" type="password" placeholder="Password" required>
+              <select id="newUserRole" class="select">
+                <option value="user">User</option>
+                <option value="admin">Admin</option>
+              </select>
+              <button type="submit" class="btn btn-primary btn-sm">Add</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+
+        {% if user.role == 'admin' %}
+        <!-- Tab 3: Sleep & Scanner -->
+        <div id="tabScanner" class="tab-panel">
+          <form id="scannerSettingsForm" class="stack-sm">
+            <p class="hint">Motion Wake and its sensitivity are controlled next to the Start/Stop Stream button.</p>
+            <label class="field">
+              <span>Auto-sleep timeout (seconds without motion). After it expires the camera follows the Motion Wake switch: On = Standby, Off = Deep Idle.</span>
+              <input id="setSleepTimeout" type="number" min="30" max="3600" value="180">
+            </label>
+            <label class="checkbox-row">
+              <input id="setAutoPrune" type="checkbox">
+              <span>Auto-delete oldest scans when storage exceeds 90% (default OFF)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="setBatteryShutdown" type="checkbox">
+              <span>Safe automatic shutdown when the battery drops to 5% or lower (default OFF, a 60 s countdown lets you cancel)</span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+          </form>
+        </div>
+
+        <!-- Tab 4: Wi-Fi & Tailscale -->
+        <div id="tabNetwork" class="tab-panel">
+          <div class="kv-grid" id="networkInfoGrid"></div>
+          <div class="card-sub mt">
+            <div class="row-between">
+              <h4>Change Wi-Fi Network</h4>
+              <button id="scanWifiBtn" class="btn btn-secondary btn-sm">Scan</button>
+            </div>
+            <p class="hint">If the new password fails, SmartScanner automatically restores the previous network or launches the setup hotspot.</p>
+            <div id="wifiList" class="wifi-list mt-sm"></div>
+            <form id="wifiConnectForm" class="inline-form mt-sm">
+              <input id="wifiSsid" type="text" placeholder="Wi-Fi SSID" required>
+              <input id="wifiPass" type="password" placeholder="Password (blank if open)">
+              <button type="submit" class="btn btn-primary btn-sm">Connect</button>
+            </form>
+            <div class="mt">
+              <button id="startHotspotBtn" class="btn btn-secondary btn-sm">Start Setup Hotspot</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 5: Updates -->
+        <div id="tabUpdates" class="tab-panel">
+          <div class="card-sub">
+            <h4>GitHub Remote Updates</h4>
+            <p class="muted">Current version: <strong>{{ version }}</strong></p>
+            <form id="repoForm" class="inline-form mt-sm">
+              <input id="githubRepoInput" type="text" placeholder="owner/SmartScanner">
+              <button type="submit" class="btn btn-secondary btn-sm">Save Repo</button>
+            </form>
+            <div class="row-gap mt">
+              <button id="checkUpdateBtn" class="btn btn-primary btn-sm">Check for Updates</button>
+              <button id="applyUpdateBtn" class="btn btn-danger btn-sm hidden">Update Now</button>
+            </div>
+            <div id="updateStatusBox" class="muted mt-sm"></div>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirmModal" class="modal modal-top hidden">
+    <div class="modal-backdrop" data-close="confirmModal"></div>
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <h3 id="confirmTitle">Confirm</h3>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" data-close="confirmModal">Cancel</button>
+        <button id="confirmOkBtn" class="btn btn-danger btn-sm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="powerOverlay" class="power-overlay hidden">
+    <div class="power-card">
+      <div id="powerSpinner" class="spinner"></div>
+      <h2 id="powerTitle">Shutting down</h2>
+      <p id="powerText" class="muted">Safe to unplug when the green LED stops blinking.</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    window.SMARTSCANNER_USER = {
+      id: {{ user.id }},
+      username: {{ user.username | tojson }},
+      role: {{ user.role | tojson }},
+      mustChangePassword: {{ 'true' if user.must_change_password else 'false' }}
+    };
+  </script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmartScanner - Sign In</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body class="login-body">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 7V5a2 2 0 0 1 2-2h2"/>
+          <path d="M20 7V5a2 2 0 0 0-2-2h-2"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h2"/>
+          <path d="M20 17v2a2 2 0 0 1-2 2h-2"/>
+          <line x1="5" y1="12" x2="19" y2="12"/>
+        </svg>
+      </div>
+      <div>
+        <h1>SmartScanner</h1>
+        <p class="subtitle">Handheld A4 Scanner &amp; Live Monitor</p>
+      </div>
+    </div>
+
+    <form id="loginForm" class="stack" autocomplete="on">
+      <label class="field">
+        <span>Username</span>
+        <input id="username" name="username" type="text" placeholder="admin" required autofocus autocomplete="username">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="password" name="password" type="password" placeholder="Enter password" required autocomplete="current-password">
+      </label>
+      <label class="checkbox-row remember-row">
+        <input id="rememberMe" name="remember" type="checkbox">
+        <span>Remember me on this device</span>
+      </label>
+      <div id="loginError" class="alert alert-error hidden"></div>
+      <button type="submit" id="loginBtn" class="btn btn-primary btn-block">Sign In</button>
+    </form>
+
+    <div class="login-foot">
+      <span>Version {{ version }}</span>
+      <span>Default: admin / admin</span>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById("loginForm");
+    const errEl = document.getElementById("loginError");
+    const btn = document.getElementById("loginBtn");
+    const rememberEl = document.getElementById("rememberMe");
+    const userEl = document.getElementById("username");
+    const USER_KEY = "smartscanner.username";
+
+    // Only the user name is remembered (never the password), and only when "Remember me" was ticked.
+    try {
+      const saved = localStorage.getItem(USER_KEY);
+      if (saved) {
+        userEl.value = saved;
+        rememberEl.checked = true;
+        document.getElementById("password").focus();
+      }
+    } catch (_) {}
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.classList.add("hidden");
+      btn.disabled = true;
+      btn.textContent = "Signing in...";
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: userEl.value.trim(),
+            password: document.getElementById("password").value,
+            remember: rememberEl.checked,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.error || "Sign in failed.";
+          errEl.classList.remove("hidden");
+        } else {
+          try {
+            if (rememberEl.checked) localStorage.setItem(USER_KEY, userEl.value.trim());
+            else localStorage.removeItem(USER_KEY);
+          } catch (_) {}
+          window.location.href = "/";
+        }
+      } catch (err) {
+        errEl.textContent = "Network error. Please retry.";
+        errEl.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign In";
+      }
+    });
+  </script>
+</body>
+</html>

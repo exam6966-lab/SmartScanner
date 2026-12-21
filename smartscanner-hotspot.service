@@ -1,0 +1,12 @@
+[Unit]
+Description=SmartScanner Wi-Fi Hotspot Fallback Guard
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/smartscanner/config.env
+ExecStart=__APP_DIR__/hotspot-guard.sh
+
+[Install]
+WantedBy=multi-user.target
