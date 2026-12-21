@@ -1,0 +1,29 @@
+# Python & runtime
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+
+# Secrets & local config
+config.env
+*.secret
+.env
+*.key
+
+# Runtime data & captures
+data/
+captures/
+*.db
+*.db-wal
+*.db-shm
+*.jpg
+*.jpeg
+*.png
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
