@@ -19,6 +19,11 @@
     sawOffline: false,
     power: null, // null | "shutdown" | "reboot"
     lowBatteryToastShown: false,
+    videos: [],
+    sideTab: "photos",
+    currentVideoId: null,
+    recBusy: false,
+    mode: "scanner",
   };
 
   const prefs = { fit: "auto", guide: "portrait" }; // fit: auto | fill | fit; guide: portrait | landscape | off
@@ -176,13 +181,12 @@
     const ch = wrap.clientHeight;
     if (!cw || !ch) return;
     const cam = state.camera || {};
-    const is720 = cam.effective_stream_quality === "720p";
     let iw = img.naturalWidth;
     let ih = img.naturalHeight;
     if (!iw || !ih) {
       const rot = (cam.rotation || 0) % 180 !== 0;
-      iw = is720 ? 16 : 4;
-      ih = is720 ? 9 : 3;
+      iw = (cam.preview_size && cam.preview_size[0]) || 4;
+      ih = (cam.preview_size && cam.preview_size[1]) || 3;
       if (rot) { const t = iw; iw = ih; ih = t; }
     }
     const fill = effectiveFill();
@@ -209,6 +213,225 @@
     guide.classList.remove("hidden");
   }
 
+  // ---- Device mode (Scanner / Camera) and recording ----
+  function applyMode(cam) {
+    const mode = cam.device_mode === "camera" ? "camera" : "scanner";
+    state.mode = mode;
+    document.body.classList.toggle("mode-camera", mode === "camera");
+    document.body.classList.toggle("mode-scanner", mode === "scanner");
+    $("modeScannerBtn").classList.toggle("active", mode === "scanner");
+    $("modeCameraBtn").classList.toggle("active", mode === "camera");
+    const rec = !!cam.recording;
+    $("modeScannerBtn").disabled = rec;
+    $("modeCameraBtn").disabled = rec;
+    if (document.activeElement !== $("cameraResSelect") && cam.camera_resolution) {
+      $("cameraResSelect").value = cam.camera_resolution;
+    }
+    if (document.activeElement !== $("snapQualitySelect") && cam.camera_snap_quality) {
+      $("snapQualitySelect").value = cam.camera_snap_quality;
+    }
+    if (mode === "scanner" && document.activeElement !== $("captureQualitySelect") && cam.scanner_resolution) {
+      $("captureQualitySelect").value = cam.scanner_resolution;
+    }
+    $("cameraResSelect").disabled = rec;
+    $("captureQualitySelect").disabled = rec;
+    $("liveStream").title = cam.preview_size
+      ? `Live view ${cam.preview_size[0]}x${cam.preview_size[1]} @ ${cam.fps || 0} fps`
+      : "";
+  }
+
+  function pad2(n) { return String(n).padStart(2, "0"); }
+
+  function renderRecording(cam) {
+    const rec = cam.recording;
+    const chip = $("recChip");
+    chip.classList.toggle("hidden", !rec);
+    ["recordBtn", "playerRecordBtn"].forEach((id) => {
+      const b = $(id);
+      b.classList.toggle("recording", !!rec);
+      b.querySelector("span").textContent = rec ? "Stop" : (id === "recordBtn" ? "Record" : "Rec");
+    });
+    if (rec) {
+      const t = Math.floor(rec.seconds || 0);
+      $("recTime").textContent = `${pad2(Math.floor(t / 60))}:${pad2(t % 60)}`;
+    }
+    state.recording = !!rec;
+  }
+
+  async function toggleRecording() {
+    if (state.recBusy) return;
+    state.recBusy = true;
+    try {
+      if (state.recording) {
+        const res = await api("/api/record/stop", { method: "POST" });
+        renderStreamState(res.camera);
+        showToast(res.video ? `Saved ${res.video.display_name}.` : "Recording stopped.");
+        loadVideos();
+        if (res.disk) renderStorage(res.disk);
+      } else {
+        const res = await api("/api/record/start", { method: "POST" });
+        renderStreamState(res.camera);
+        showToast(`Recording ${res.recording.name}...`, "ok", 2500);
+      }
+    } catch (err) {
+      showToast(err.message, "err", 6000);
+    } finally {
+      state.recBusy = false;
+      refreshStatus();
+    }
+  }
+
+  async function setMode(mode) {
+    if (mode === state.mode) return;
+    try {
+      const res = await api("/api/mode", { method: "POST", body: { mode } });
+      state.streamActive = false; // reconnect the stream for the new frame size
+      renderStreamState(res.camera);
+      showToast(mode === "camera"
+        ? "Camera mode: 720p/1080p view, photos 5-8MP, manual recording."
+        : "Scanner mode: live view and capture share one resolution.");
+    } catch (err) {
+      showToast(err.message, "err", 5000);
+    }
+  }
+
+  async function doSnapshot() {
+    const btn = $("snapshotBtn");
+    if (state.pendingCapture) return;
+    btn.disabled = true;
+    $("captureOverlay").classList.remove("hidden");
+    $("captureOverlayText").textContent = "Taking photo...";
+    state.pendingCapture = true;
+    try {
+      const res = await api("/api/snapshot", { method: "POST", body: { quality: $("snapQualitySelect").value } });
+      state.pendingCapture = false;
+      state.images.unshift(res.image);
+      renderGallery();
+      showToast(`Saved ${res.image.display_name}.`);
+      setSideTab("photos");
+    } catch (err) {
+      state.pendingCapture = false;
+      showToast(err.message, "err", 6000);
+    } finally {
+      state.pendingCapture = false;
+      $("captureOverlay").classList.add("hidden");
+      $("captureOverlayText").textContent = "Focusing and capturing - hold the camera steady...";
+      btn.disabled = false;
+      refreshStatus();
+    }
+  }
+
+  // ---- Videos tab ----
+  function setSideTab(tab) {
+    state.sideTab = tab;
+    const photos = tab === "photos";
+    $("sideTabPhotos").classList.toggle("active", photos);
+    $("sideTabVideos").classList.toggle("active", !photos);
+    $("galleryList").classList.toggle("hidden", !photos);
+    $("videoList").classList.toggle("hidden", photos);
+    $("selectAllBtn").classList.toggle("hidden", !photos);
+    if (!photos) $("deleteSelectedBtn").classList.add("hidden");
+    else updateSelectionUI();
+    if (!photos) loadVideos();
+  }
+
+  async function loadVideos() {
+    try {
+      const data = await api("/api/videos");
+      state.videos = data.videos || [];
+      renderStorage(data.disk);
+      renderVideos();
+    } catch (_) {}
+  }
+
+  function makeVideoCard(v) {
+    const card = document.createElement("div");
+    card.className = "scan-card";
+    card.style.gridTemplateColumns = "88px 1fr auto";
+    const thumb = document.createElement("img");
+    thumb.className = "scan-thumb";
+    thumb.src = `/api/videos/${v.id}/thumb`;
+    thumb.alt = v.display_name;
+    thumb.onerror = () => { thumb.style.visibility = "hidden"; };
+    const info = document.createElement("div");
+    info.className = "scan-info";
+    const tag = v.status === "ready" ? "" :
+      `<span class="scan-tag bad">${esc(v.status === "recording" ? "Recording" : v.status)}</span>`;
+    const secs = Math.round(v.duration_sec || 0);
+    info.innerHTML = `
+      <div class="scan-name">${esc(v.display_name)}</div>
+      <div class="scan-meta">${v.width}x${v.height} &bull; ${pad2(Math.floor(secs / 60))}:${pad2(secs % 60)} &bull; ${formatBytes(v.size_bytes)}</div>
+      <div class="scan-meta">${esc(formatTime(v.recorded_at, v.time_synced))} &bull; ${esc(v.source_mode)}</div>
+      <div>${tag}</div>`;
+    const actions = document.createElement("div");
+    actions.className = "scan-card-actions";
+    const dl = document.createElement("a");
+    dl.href = `/api/videos/${v.id}/download`;
+    dl.className = "btn btn-sm btn-ghost";
+    dl.textContent = "DL";
+    dl.addEventListener("click", (e) => e.stopPropagation());
+    const del = document.createElement("button");
+    del.className = "btn btn-sm btn-ghost";
+    del.textContent = "X";
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      askConfirm("Delete Video", `Delete ${v.display_name}?`, () => deleteVideo(v.id));
+    });
+    actions.append(dl, del);
+    card.addEventListener("click", () => openVideo(v.id));
+    card.append(thumb, info, actions);
+    return card;
+  }
+
+  function renderVideos() {
+    const list = $("videoList");
+    $("videoCount").textContent = String(state.videos.length);
+    list.innerHTML = "";
+    if (!state.videos.length) {
+      list.innerHTML = '<div class="empty-state">No videos yet. Press Record to start.</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const v of state.videos) frag.appendChild(makeVideoCard(v));
+    list.appendChild(frag);
+  }
+
+  async function deleteVideo(id) {
+    try {
+      await api("/api/videos/delete", { method: "POST", body: { ids: [id] } });
+      if (state.currentVideoId === id) closeVideo();
+      showToast("Video deleted.");
+      loadVideos();
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  }
+
+  function openVideo(id) {
+    const v = state.videos.find((x) => x.id === id);
+    if (!v) return;
+    if (v.status !== "ready") {
+      showToast("This recording is not playable (" + v.status + ").", "warn");
+      return;
+    }
+    state.currentVideoId = id;
+    $("videoTitle").textContent = v.display_name;
+    $("videoDownloadBtn").href = `/api/videos/${id}/download`;
+    $("videoMeta").textContent = `${v.width}x${v.height} | ${Math.round(v.duration_sec)} s | ${formatBytes(v.size_bytes)}`;
+    const player = $("videoPlayer");
+    player.src = `/api/videos/${id}/file`;
+    openModal("videoModal");
+  }
+
+  function closeVideo() {
+    const player = $("videoPlayer");
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    state.currentVideoId = null;
+    closeModal("videoModal");
+  }
+
   // ---- Stream rendering ----
   function renderStreamState(cam) {
     const img = $("liveStream");
@@ -220,9 +443,8 @@
 
     state.camera = cam;
     $("rotLabel").textContent = cam.rotation;
-    if (document.activeElement !== $("streamQualitySelect")) {
-      $("streamQualitySelect").value = cam.stream_quality;
-    }
+    applyMode(cam);
+    renderRecording(cam);
 
     // Motion Wake switch mirrors the server state (unless the user is touching it)
     const mw = $("motionWakeChk");
@@ -324,9 +546,9 @@
       pill.className = "pill battery-pill pill-warn";
     } else {
       icon.innerHTML = batteryIconSvg(0, "good", false, true);
-      text.textContent = "AC only";
-      pill.title = bat.message || "Powered from the wall adapter, no battery detected";
-      pill.className = "pill battery-pill pill-neutral";
+      text.textContent = "No battery data";
+      pill.title = (bat.message || "No battery module detected") + " - click for details";
+      pill.className = "pill battery-pill pill-warn";
     }
   }
 
@@ -528,6 +750,14 @@
       if (sig(fresh) !== sig(state.images)) {
         state.images = fresh;
         renderGallery();
+      }
+      if (state.sideTab === "videos" || state.recording) {
+        const vd = await api("/api/videos");
+        const vs = (a) => a.map((v) => `${v.id}:${v.status}:${v.size_bytes}`).join(",");
+        if (vs(vd.videos || []) !== vs(state.videos)) {
+          state.videos = vd.videos || [];
+          renderVideos();
+        }
       }
     } catch (_) {}
   }
@@ -990,6 +1220,7 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (isOpen("confirmModal")) closeModal("confirmModal");
+      else if (isOpen("videoModal")) closeVideo();
       else if (isOpen("previewModal")) closeViewer();
       else if (isOpen("settingsModal")) closeModal("settingsModal");
       return;
@@ -1304,16 +1535,40 @@
     }
   });
 
-  $("streamQualitySelect").addEventListener("change", async (e) => {
+  $("cameraResSelect").addEventListener("change", async (e) => {
     try {
       await api("/api/stream/quality", { method: "POST", body: { quality: e.target.value } });
-      showToast(e.target.value === "720p"
-        ? "Stream quality 720p (16:9 crops the view; capture still uses the full frame)."
-        : `Stream quality set to ${e.target.value}.`);
+      showToast(`Camera view ${e.target.value} (16:9, lower frame rate to save heat and power).`);
       state.streamActive = false; // reconnect the stream with the new frame size
       refreshStatus();
     } catch (err) {
       showToast(err.message, "err");
+      refreshStatus();
+    }
+  });
+
+  $("snapQualitySelect").addEventListener("change", () => {});
+  $("snapshotBtn").addEventListener("click", doSnapshot);
+  $("recordBtn").addEventListener("click", toggleRecording);
+  $("playerRecordBtn").addEventListener("click", toggleRecording);
+  $("modeScannerBtn").addEventListener("click", () => setMode("scanner"));
+  $("modeCameraBtn").addEventListener("click", () => setMode("camera"));
+  $("sideTabPhotos").addEventListener("click", () => setSideTab("photos"));
+  $("sideTabVideos").addEventListener("click", () => setSideTab("videos"));
+  $("videoCloseBtn").addEventListener("click", closeVideo);
+  $("videoDeleteBtn").addEventListener("click", () => {
+    const id = state.currentVideoId;
+    if (id) askConfirm("Delete Video", "Delete this video?", () => deleteVideo(id));
+  });
+  $("captureQualitySelect").addEventListener("change", async (e) => {
+    try {
+      await api("/api/scanner/resolution", { method: "POST", body: { quality: e.target.value } });
+      state.streamActive = false; // the live view is rebuilt at the new resolution
+      showToast(`Scanner ${e.target.value}: live view and capture use the same setup.`);
+      refreshStatus();
+    } catch (err) {
+      showToast(err.message, "err");
+      refreshStatus();
     }
   });
 
@@ -1341,7 +1596,7 @@
   });
 
   $("captureBtn").addEventListener("click", doCapture);
-  $("playerCaptureBtn").addEventListener("click", doCapture);
+  $("playerCaptureBtn").addEventListener("click", () => (state.mode === "camera" ? doSnapshot() : doCapture()));
 
   $("selectAllBtn").addEventListener("click", () => {
     if (state.selectedIds.size === state.images.length && state.images.length > 0) {
@@ -1599,6 +1854,10 @@
   syncSidebar();
   loadInitialSettings();
   loadGallery();
+  loadVideos();
+  $("batteryPill").style.cursor = "pointer";
+  $("batteryPill").addEventListener("click", () => openSettings("tabSystem"));
+  loadVideos();
   refreshStatus();
   state.pollTimer = setInterval(refreshStatus, 4000);
 })();

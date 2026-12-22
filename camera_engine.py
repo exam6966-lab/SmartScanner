@@ -1,4 +1,16 @@
-"""Single-producer camera manager for Arducam 64MP Hawkeye on Pi Zero 2 W."""
+"""Single-producer camera manager for Arducam 64MP Hawkeye on Pi Zero 2 W.
+
+Two device modes share one camera:
+
+* Scanner - the live view and the capture come from ONE running camera configuration
+  (same sensor mode, same field of view, same exposure and focus). The preview is a
+  downscaled copy made by the ISP; a capture is a full-resolution frame of that same
+  configuration, so what is framed in the preview is exactly what is saved.
+* Camera  - surveillance view at 720p or 1080p with a modest frame rate to save heat
+  and power. Photos (5MP / 8MP) switch briefly to still mode.
+
+Video recording (H.264 via the hardware encoder, MP4 via ffmpeg) is manual in both modes.
+"""
 
 import gc
 import logging
@@ -30,21 +42,34 @@ except Exception:
 
 log = logging.getLogger("smartscanner.camera")
 
-# Stream quality presets. Preview and capture share the same 4:3 full-sensor field of view,
-# so what is framed in the preview is what the final image contains. 720p is 16:9 and crops the view.
-STREAM_PRESETS: Dict[str, Dict[str, Any]] = {
-    "360p": {"size": (480, 360), "fps": 8, "jpeg_q": 65, "label": "360p (Low, 4:3)", "full_fov": True},
-    "480p": {"size": (640, 480), "fps": 12, "jpeg_q": 70, "label": "480p (Balanced, 4:3)", "full_fov": True},
-    "720p": {"size": (1280, 720), "fps": 10, "jpeg_q": 72, "label": "720p (HD, crops view)", "full_fov": False},
+DEVICE_MODES = ("scanner", "camera")
+
+# Camera (surveillance) presets. Lower frame rates keep heat and power down on the Pi Zero 2 W.
+CAMERA_PRESETS: Dict[str, Dict[str, Any]] = {
+    "720p": {
+        "size": (1280, 720), "label": "720p", "jpeg_q": 65, "bitrate": 3_000_000,
+        "preview_fps": config.CAM_720_PREVIEW_FPS, "record_fps": config.CAM_720_RECORD_FPS,
+    },
+    "1080p": {
+        "size": (1920, 1080), "label": "1080p", "jpeg_q": 65, "bitrate": 5_000_000,
+        "preview_fps": config.CAM_1080_PREVIEW_FPS, "record_fps": config.CAM_1080_RECORD_FPS,
+    },
 }
 
-# Capture presets strictly limited to 5MP, 8MP, 10MP, and 12MP (all 4:3)
+# Scanner live view: 4:3 downscaled copy of the capture configuration (same field of view).
+SCANNER_VIEW: Dict[str, Any] = {
+    "size": (config.SCANNER_PREVIEW_W, config.SCANNER_PREVIEW_H), "jpeg_q": 72, "bitrate": 4_000_000,
+    "preview_fps": config.SCANNER_PREVIEW_FPS, "record_fps": config.SCANNER_RECORD_FPS,
+}
+
+# Capture presets (all 4:3). Camera-mode photos are limited to 5MP and 8MP.
 CAPTURE_PRESETS: Dict[str, Dict[str, Any]] = {
     "5MP": {"size": (2592, 1944), "label": "5MP (Fast)"},
     "8MP": {"size": (3264, 2448), "label": "8MP (Good)"},
     "10MP": {"size": (3648, 2736), "label": "10MP (A4 Best)"},
     "12MP": {"size": (4000, 3000), "label": "12MP (High)"},
 }
+CAMERA_SNAP_QUALITIES = ("5MP", "8MP")
 
 # Motion wake sensitivity levels (pixel-difference threshold; lower = more sensitive)
 MOTION_LEVELS: Dict[str, int] = {"low": 30, "medium": 18, "high": 10}
@@ -63,6 +88,17 @@ def _rotate_frame(frame: np.ndarray, rotation: int) -> np.ndarray:
     return frame
 
 
+def yuv420_to_bgr(arr: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Convert a picamera2 YUV420 array (height*3/2 rows, stride columns) to a BGR image."""
+    bgr = cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_I420)
+    return bgr[:height, :width]
+
+
+def _frame_limits(fps: float) -> Tuple[int, int]:
+    d = int(1_000_000 / max(1.0, float(fps)))
+    return (d, d)
+
+
 class CameraEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -72,17 +108,30 @@ class CameraEngine:
 
         self._picam: Optional[Any] = None
         self._has_af: bool = False
+        self._lens_by_mode: Dict[str, Optional[float]] = {"scanner": None, "camera": None}
         self._last_lens_pos: Optional[float] = None
 
         self._state: str = "deep_idle"  # 'active' | 'motion_standby' | 'deep_idle'
-        self._current_cam_mode: Optional[str] = None  # 'stream:<q>' | 'standby' | None
+        self._current_cam_mode: Optional[str] = None  # 'scan:<res>' | 'cam:<res>' | 'legacy' | 'standby' | None
+        self._preview_stream: str = "main"
+        self._preview_fmt: str = "YUV420"
+        self._main_size: Tuple[int, int] = (0, 0)
+        self._preview_size: Tuple[int, int] = (0, 0)
+        self._sensor_fps: float = 0.0
+        self._unified_ok: bool = bool(config.SCANNER_UNIFIED)
         self._manual_stopped: bool = False
         self._busy_capturing: bool = False
         self._last_error: Optional[str] = None
 
         settings = db.get_settings()
-        q = settings["stream_quality"]
-        self._stream_quality: str = q if q in STREAM_PRESETS else "480p"
+        self._device_mode: str = settings["device_mode"] if settings["device_mode"] in DEVICE_MODES else "scanner"
+        self._camera_res: str = settings["camera_res"] if settings["camera_res"] in CAMERA_PRESETS else "720p"
+        self._camera_snap: str = (
+            settings["camera_snap_quality"] if settings["camera_snap_quality"] in CAMERA_SNAP_QUALITIES else "5MP"
+        )
+        self._scanner_res: str = (
+            settings["capture_quality"] if settings["capture_quality"] in CAPTURE_PRESETS else "10MP"
+        )
         self._rotation: int = settings["rotation"] % 360
         self._sleep_timeout_sec: int = max(30, settings["sleep_timeout_sec"])
         self._motion_wake_enabled: bool = bool(settings["motion_wake_enabled"])
@@ -96,6 +145,20 @@ class CameraEngine:
         self._prev_y: Optional[np.ndarray] = None
         self._motion_streak: int = 0
         self._standby_since: float = 0.0
+        self._fps_actual: float = 0.0
+
+        # Recording state
+        self._recording: bool = False
+        self._rec_video: Optional[Dict[str, Any]] = None
+        self._rec_started: float = 0.0
+        self._rec_path: Optional[Path] = None
+
+        try:
+            n = db.fix_stale_videos()
+            if n:
+                log.warning("Marked %s unfinished recording(s) as incomplete.", n)
+        except Exception as exc:
+            log.debug("fix_stale_videos failed: %s", exc)
 
         self._running: bool = True
         self._worker = threading.Thread(target=self._loop, name="camera-engine", daemon=True)
@@ -105,13 +168,31 @@ class CameraEngine:
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
+            preset = self._run_preset()
+            rec = None
+            if self._recording and self._rec_video:
+                rec = {
+                    "id": self._rec_video["id"],
+                    "name": self._rec_video["display_name"],
+                    "seconds": round(time.time() - self._rec_started, 1),
+                    "max_seconds": config.RECORD_MAX_MIN * 60,
+                }
             return {
                 "available": PICAMERA2_AVAILABLE,
                 "state": self._state,
+                "device_mode": self._device_mode,
                 "manual_stopped": self._manual_stopped,
                 "busy_capturing": self._busy_capturing,
-                "stream_quality": self._stream_quality,
-                "effective_stream_quality": "360p" if self._thermal_throttled else self._stream_quality,
+                "scanner_resolution": self._scanner_res,
+                "camera_resolution": self._camera_res,
+                "effective_camera_resolution": self._effective_camera_res(),
+                "camera_snap_quality": self._camera_snap,
+                "camera_resolutions": list(CAMERA_PRESETS.keys()),
+                "preview_size": list(preset["size"]),
+                "target_fps": round(self._target_preview_fps(), 1),
+                "fps": round(self._fps_actual, 1),
+                "unified_capture": bool(self._unified_ok),
+                "recording": rec,
                 "thermal_throttled": self._thermal_throttled,
                 "rotation": self._rotation,
                 "active_viewers": self._active_viewers,
@@ -130,8 +211,6 @@ class CameraEngine:
         with self._lock:
             self._sleep_timeout_sec = max(30, s["sleep_timeout_sec"])
             self._motion_sensitivity = max(5, min(60, s["motion_sensitivity"]))
-            if s["stream_quality"] in STREAM_PRESETS:
-                self._stream_quality = s["stream_quality"]
             self._rotation = s["rotation"] % 360
             self._set_motion_wake_locked(bool(s["motion_wake_enabled"]))
 
@@ -159,6 +238,8 @@ class CameraEngine:
         if level is not None and level not in MOTION_LEVELS:
             raise ValueError("Unsupported sensitivity. Allowed: low, medium, high.")
         with self._lock:
+            if self._recording and not enabled:
+                pass  # harmless: the state machine never sleeps while recording
             if level is not None:
                 self._motion_sensitivity = MOTION_LEVELS[level]
             self._set_motion_wake_locked(bool(enabled))
@@ -179,6 +260,8 @@ class CameraEngine:
     def stop_stream(self) -> str:
         """Stop live streaming and enter the state chosen by the Motion Wake switch."""
         with self._lock:
+            if self._recording:
+                raise RuntimeError("Stop the recording first.")
             self._manual_stopped = True
             self._prev_y = None
             self._motion_streak = 0
@@ -186,14 +269,62 @@ class CameraEngine:
             self._state = "motion_standby" if self._motion_wake_enabled else "deep_idle"
             return self._state
 
-    def set_stream_quality(self, quality: str) -> str:
-        if quality not in STREAM_PRESETS:
-            raise ValueError("Unsupported stream quality.")
+    def set_device_mode(self, mode: str) -> Dict[str, Any]:
+        if mode not in DEVICE_MODES:
+            raise ValueError("Unsupported mode. Allowed: scanner, camera.")
         with self._lock:
-            self._stream_quality = quality
+            if self._recording:
+                raise RuntimeError("Stop the recording before switching mode.")
+            if self._busy_capturing:
+                raise RuntimeError("Camera is busy. Please wait a moment.")
+            if mode != self._device_mode:
+                self._device_mode = mode
+                self._safe_stop_camera()  # next frame reconfigures for the new mode
+                self._prev_y = None
+            self._manual_stopped = False
             self._last_activity_ts = time.time()
-        db.set_setting("stream_quality", quality)
+            self._last_motion_ts = time.time()
+            self._state = "active"
+        db.set_setting("device_mode", mode)
+        return self.get_status()
+
+    def set_camera_resolution(self, res: str) -> str:
+        if res not in CAMERA_PRESETS:
+            raise ValueError("Unsupported camera resolution. Allowed: " + ", ".join(CAMERA_PRESETS))
+        with self._lock:
+            if self._recording:
+                raise RuntimeError("Stop the recording before changing the resolution.")
+            self._camera_res = res
+            self._last_activity_ts = time.time()
+        db.set_setting("camera_res", res)
+        return res
+
+    def set_camera_snapshot_quality(self, quality: str) -> str:
+        if quality not in CAMERA_SNAP_QUALITIES:
+            raise ValueError("Camera photos support 5MP or 8MP only.")
+        with self._lock:
+            self._camera_snap = quality
+        db.set_setting("camera_snap_quality", quality)
         return quality
+
+    def set_scanner_resolution(self, quality: str) -> str:
+        """Live view and capture share this resolution, so changing it reconfigures the camera."""
+        if quality not in CAPTURE_PRESETS:
+            raise ValueError("Unsupported scanner resolution. Allowed: 5MP, 8MP, 10MP, 12MP.")
+        with self._lock:
+            if quality != self._scanner_res:
+                if self._recording:
+                    raise RuntimeError("Stop the recording before changing the resolution.")
+                self._scanner_res = quality
+                if self._device_mode == "scanner":
+                    self._safe_stop_camera()
+            self._last_activity_ts = time.time()
+        db.set_setting("capture_quality", quality)
+        return quality
+
+    # Backwards-compatible name used by older clients: maps to the camera resolution.
+    def set_stream_quality(self, quality: str) -> str:
+        return self.set_camera_resolution(quality)
 
     def rotate_next(self) -> int:
         with self._lock:
@@ -211,10 +342,27 @@ class CameraEngine:
             self._busy_capturing = True
             self._last_activity_ts = time.time()
             try:
-                lens = self._run_fast_af_locked()
+                self._lens_by_mode[self._device_mode] = None
+                self._ensure_run_config()
+                lens = self._autofocus_cycle_locked()
                 return {"ok": lens is not None, "lens_position": round(lens, 2) if lens is not None else None}
             finally:
                 self._busy_capturing = False
+
+    # ---- Capture: scanner ----
+
+    def _check_storage(self) -> None:
+        disk = health.get_disk_status()
+        settings = db.get_settings()
+        if not disk["can_save"]:
+            if settings["auto_prune"]:
+                self._prune_oldest_images(5)
+                disk = health.get_disk_status()
+            if not disk["can_save"]:
+                raise RuntimeError(
+                    f"Storage almost full ({disk['used_pct']}% used, {disk['free_gb']} GB free). "
+                    "Please delete old items before capturing new ones."
+                )
 
     def capture_scan(
         self,
@@ -226,20 +374,11 @@ class CameraEngine:
         if quality not in CAPTURE_PRESETS:
             raise ValueError("Unsupported capture quality. Allowed: 5MP, 8MP, 10MP, 12MP.")
         if mode not in CAPTURE_MODES:
-            raise ValueError("Unsupported scan mode. Allowed: original, enhanced, bw.")
+            raise ValueError("Unsupported scan mode. Allowed: original, enhanced, enhanced_color, bw.")
+        if self._device_mode != "scanner":
+            raise ValueError("Switch to Scanner mode to scan documents.")
 
-        # Storage policy check
-        disk = health.get_disk_status()
-        settings = db.get_settings()
-        if not disk["can_save"]:
-            if settings["auto_prune"]:
-                self._prune_oldest_images(5)
-                disk = health.get_disk_status()
-            if not disk["can_save"]:
-                raise RuntimeError(
-                    f"Storage almost full ({disk['used_pct']}% used, {disk['free_gb']} GB free). "
-                    "Please delete old scans before capturing new ones."
-                )
+        self._check_storage()
 
         # Memory guard for 12MP (proven safe at >= 140MB free)
         effective_quality = quality
@@ -256,63 +395,36 @@ class CameraEngine:
         if not PICAMERA2_AVAILABLE:
             raise RuntimeError("Camera hardware is not available.")
 
-        target_size = CAPTURE_PRESETS[effective_quality]["size"]
-
         with self._lock:
             if self._busy_capturing:
                 raise RuntimeError("Camera is busy. Please wait a moment.")
+            if self._recording:
+                raise RuntimeError("Stop the recording before scanning.")
             self._busy_capturing = True
             self._last_activity_ts = time.time()
             self._last_motion_ts = time.time()
             prev_state = self._state
             rotation = self._rotation
-            tmp_path = None
+            tmp_path: Optional[Path] = None
             t_begin = time.time()
             try:
-                # 1) Fast AF-lock in the current 4:3 full-FOV stream mode (about 0.6 s)
-                lens = self._run_fast_af_locked()
-                t_af = time.time()
+                if effective_quality != self._scanner_res:
+                    self.set_scanner_resolution(effective_quality)
 
-                # 2) Switch to the requested still resolution with locked focus
-                self._ensure_picam_open()
-                if self._current_cam_mode is not None:
-                    self._picam.stop()
-                    self._current_cam_mode = None
-
-                still_cfg = self._picam.create_still_configuration(
-                    main={"size": target_size, "format": "RGB888"}
-                )
-                self._picam.configure(still_cfg)
-                ctrl: Dict[str, Any] = self._full_fov_controls()
-                ctrl["ExposureValue"] = float(config.EXPOSURE_BIAS_EV)
-                if config.STILL_SHORT_EXPOSURE and libcamera_controls is not None:
+                if self._unified_ok:
                     try:
-                        ctrl["AeExposureMode"] = libcamera_controls.AeExposureModeEnum.Short
-                    except Exception:
-                        pass
-                if self._has_af and lens is not None:
-                    ctrl["AfMode"] = 0
-                    ctrl["LensPosition"] = float(lens)
-                self._set_controls_safe(ctrl)
-                self._picam.start()
+                        tmp_path, t_af, t_settle, t_shot = self._grab_scanner_frame_locked(t_begin)
+                    except Exception as exc:
+                        # Out of CMA/RAM or driver refusal: fall back once to the old path for this session.
+                        log.error("Unified scanner capture failed (%s); using still-mode capture.", exc)
+                        self._unified_ok = False
+                        self._safe_stop_camera()
+                        tmp_path = None
+                if tmp_path is None:
+                    tmp_path, t_af, t_settle, t_shot = self._capture_via_still_mode_locked(
+                        CAPTURE_PRESETS[effective_quality]["size"], t_begin, scanner_controls=True
+                    )
 
-                # Let lens, auto-exposure and white balance converge before the real shot
-                time.sleep(config.AF_SETTLE_SEC)
-                for _ in range(max(0, config.AE_SETTLE_FRAMES)):
-                    try:
-                        self._picam.capture_metadata()
-                    except Exception:
-                        break
-                t_settle = time.time()
-
-                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
-                    tmp_path = Path(tf.name)
-                self._picam.capture_file(str(tmp_path))
-                self._picam.stop()
-                self._current_cam_mode = None
-                t_shot = time.time()
-
-                # 3) Save using the strictly monotonic global sequence number (clock-independent)
                 seq = db.reserve_next_image_id()
                 names = db.image_names(effective_quality, seq)
                 config.ensure_dirs()
@@ -330,48 +442,20 @@ class CameraEngine:
                 )
                 size_bytes = dst_path.stat().st_size
 
-                temp_c = health.get_cpu_temp_c()
-                thr = health.get_throttled()
-                meta = {
-                    "id": seq,
-                    "filename": names["filename"],
-                    "display_name": names["display_name"],
-                    "thumb_filename": names["thumb_filename"],
-                    "width": res.width,
-                    "height": res.height,
-                    "resolution_label": effective_quality,
-                    "mode": mode,
-                    "size_bytes": size_bytes,
-                    "sharpness": res.sharpness,
-                    "is_blurry": res.is_blurry,
-                    "deskewed": res.deskewed,
-                    "rotation": rotation,
-                    "captured_by": username,
-                    "captured_at": db.utc_now_iso(),
-                    "time_synced": health.is_time_synced(),
-                    "temp_c": temp_c,
-                    "throttled": thr.get("raw"),
-                }
-                saved = db.insert_image(meta)
+                saved = db.insert_image(self._image_meta(
+                    seq, names, res, effective_quality, mode, size_bytes, rotation, username
+                ))
                 notices = [n for n in (fallback_note, res.crop_note) if n]
                 if notices:
                     saved["notice"] = " ".join(notices)
                 self._last_error = None
                 self._prev_y = None
-                # Wake into active mode if user was not manually stopped
-                if not self._manual_stopped:
-                    self._state = "active"
-                else:
-                    self._state = prev_state
+                self._state = "active" if not self._manual_stopped else prev_state
                 t_end = time.time()
                 log.info(
-                    "capture timing %s: af=%.2fs settle=%.2fs shot=%.2fs process=%.2fs total=%.2fs",
-                    names["display_name"],
-                    t_af - t_begin,
-                    t_settle - t_af,
-                    t_shot - t_settle,
-                    t_end - t_shot,
-                    t_end - t_begin,
+                    "scan timing %s: af=%.2fs settle=%.2fs shot=%.2fs process=%.2fs total=%.2fs unified=%s",
+                    names["display_name"], t_af - t_begin, t_settle - t_af, t_shot - t_settle,
+                    t_end - t_shot, t_end - t_begin, self._unified_ok,
                 )
                 return saved
             except Exception as exc:
@@ -379,13 +463,272 @@ class CameraEngine:
                 self._safe_stop_camera()
                 raise
             finally:
-                if tmp_path is not None and tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
+                self._discard(tmp_path)
                 self._busy_capturing = False
                 gc.collect()
+
+    def _image_meta(self, seq: int, names: Dict[str, str], res: Any, quality: str, mode: str,
+                    size_bytes: int, rotation: int, username: str) -> Dict[str, Any]:
+        thr = health.get_throttled()
+        return {
+            "id": seq,
+            "filename": names["filename"],
+            "display_name": names["display_name"],
+            "thumb_filename": names["thumb_filename"],
+            "width": res.width,
+            "height": res.height,
+            "resolution_label": quality,
+            "mode": mode,
+            "size_bytes": size_bytes,
+            "sharpness": res.sharpness,
+            "is_blurry": res.is_blurry,
+            "deskewed": res.deskewed,
+            "rotation": rotation,
+            "captured_by": username,
+            "captured_at": db.utc_now_iso(),
+            "time_synced": health.is_time_synced(),
+            "temp_c": health.get_cpu_temp_c(),
+            "throttled": thr.get("raw"),
+        }
+
+    @staticmethod
+    def _discard(path: Optional[Path]) -> None:
+        if path is not None and path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def _grab_scanner_frame_locked(self, t_begin: float) -> Tuple[Path, float, float, float]:
+        """Capture a full-resolution frame from the SAME configuration that feeds the live view."""
+        self._ensure_run_config()
+        lens = self._autofocus_cycle_locked()
+        t_af = time.time()
+        time.sleep(0.12)  # let a frame or two pass with the lens locked
+        for _ in range(2):
+            req = self._picam.capture_request()
+            req.release()
+        t_settle = time.time()
+
+        req = self._picam.capture_request()
+        try:
+            arr = req.make_array("main")
+        finally:
+            req.release()
+        w, h = self._main_size
+        bgr = yuv420_to_bgr(arr, w, h) if self._preview_fmt == "YUV420" else arr
+        del arr
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        cv2.imwrite(str(tmp_path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        del bgr
+        _ = lens
+        return tmp_path, t_af, t_settle, time.time()
+
+    def _capture_via_still_mode_locked(
+        self, target_size: Tuple[int, int], t_begin: float, scanner_controls: bool
+    ) -> Tuple[Path, float, float, float]:
+        """Stop the live view, take one still at the requested size, and leave the camera stopped."""
+        self._ensure_picam_open()
+        self._safe_stop_camera()
+        mode_key = "scanner" if scanner_controls else "camera"
+        lens = self._lens_by_mode.get(mode_key)
+        t_af = time.time()
+
+        still_cfg = self._picam.create_still_configuration(main={"size": target_size, "format": "RGB888"})
+        self._picam.configure(still_cfg)
+        ctrl: Dict[str, Any] = self._full_fov_controls()
+        if scanner_controls:
+            ctrl["ExposureValue"] = float(config.EXPOSURE_BIAS_EV)
+            if config.STILL_SHORT_EXPOSURE and libcamera_controls is not None:
+                try:
+                    ctrl["AeExposureMode"] = libcamera_controls.AeExposureModeEnum.Short
+                except Exception:
+                    pass
+        self._set_controls_safe(ctrl)
+        self._picam.start()
+        if self._has_af:
+            try:
+                if lens is None:
+                    self._picam.autofocus_cycle()
+                    md = self._picam.capture_metadata()
+                    if md.get("LensPosition") is not None:
+                        lens = float(md["LensPosition"])
+                        self._lens_by_mode[mode_key] = lens
+                if lens is not None:
+                    self._set_controls_safe({"AfMode": 0, "LensPosition": float(lens)})
+            except Exception:
+                pass
+        t_af = time.time()
+
+        time.sleep(config.AF_SETTLE_SEC)
+        for _ in range(max(0, config.AE_SETTLE_FRAMES)):
+            try:
+                self._picam.capture_metadata()
+            except Exception:
+                break
+        t_settle = time.time()
+
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        self._picam.capture_file(str(tmp_path))
+        self._picam.stop()
+        self._current_cam_mode = None
+        return tmp_path, t_af, t_settle, time.time()
+
+    # ---- Capture: camera-mode photo ----
+
+    def capture_snapshot(self, quality: Optional[str], username: str) -> Dict[str, Any]:
+        """Camera-mode photo (5MP / 8MP). While recording it saves the current video frame instead."""
+        if self._device_mode != "camera":
+            raise ValueError("Switch to Camera mode to take surveillance photos.")
+        quality = quality or self._camera_snap
+        if quality not in CAMERA_SNAP_QUALITIES:
+            raise ValueError("Camera photos support 5MP or 8MP only.")
+        self._check_storage()
+        if not PICAMERA2_AVAILABLE:
+            raise RuntimeError("Camera hardware is not available.")
+
+        with self._lock:
+            if self._busy_capturing:
+                raise RuntimeError("Camera is busy. Please wait a moment.")
+            self._busy_capturing = True
+            self._last_activity_ts = time.time()
+            rotation = self._rotation
+            prev_state = self._state
+            tmp_path: Optional[Path] = None
+            t_begin = time.time()
+            try:
+                label = quality
+                if self._recording:
+                    bgr, _ = self._read_preview()
+                    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                        tmp_path = Path(tf.name)
+                    cv2.imwrite(str(tmp_path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                    label = self._effective_camera_res()
+                else:
+                    tmp_path, _, _, _ = self._capture_via_still_mode_locked(
+                        CAPTURE_PRESETS[quality]["size"], t_begin, scanner_controls=False
+                    )
+                seq = db.reserve_next_image_id()
+                names = db.image_names(label, seq)
+                config.ensure_dirs()
+                dst_path = config.SCANS_DIR / names["filename"]
+                thumb_path = config.THUMBS_DIR / names["thumb_filename"]
+                res = scanner_proc.process_scan(
+                    src_path=tmp_path, dst_path=dst_path, thumb_path=thumb_path, mode="original",
+                    auto_crop=False, rotation=rotation, blur_threshold=config.BLUR_THRESHOLD,
+                )
+                saved = db.insert_image(self._image_meta(
+                    seq, names, res, label, "camera", dst_path.stat().st_size, rotation, username
+                ))
+                self._last_error = None
+                self._state = "active" if not self._manual_stopped else prev_state
+                return saved
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._safe_stop_camera()
+                raise
+            finally:
+                self._discard(tmp_path)
+                self._busy_capturing = False
+                gc.collect()
+
+    # ---- Video recording (manual, both modes) ----
+
+    def start_recording(self, username: str) -> Dict[str, Any]:
+        if not PICAMERA2_AVAILABLE:
+            raise RuntimeError("Camera hardware is not available.")
+        self._check_storage()
+        with self._lock:
+            if self._recording:
+                raise RuntimeError("Already recording.")
+            if self._busy_capturing:
+                raise RuntimeError("Camera is busy. Please wait a moment.")
+            try:
+                from picamera2.encoders import H264Encoder
+                from picamera2.outputs import FfmpegOutput
+            except Exception as exc:
+                raise RuntimeError(f"Video encoder is not available: {exc}")
+
+            self._manual_stopped = False
+            self._state = "active"
+            self._last_activity_ts = time.time()
+            self._ensure_run_config()
+            preset = self._run_preset()
+            w, h = self._preview_size
+            rec_fps = float(preset["record_fps"])
+
+            bgr, _ = self._read_preview()
+            video = db.reserve_video({
+                "width": w, "height": h, "fps": rec_fps,
+                "resolution_label": self._record_label(),
+                "source_mode": self._device_mode,
+                "recorded_by": username,
+                "recorded_at": db.utc_now_iso(),
+                "time_synced": health.is_time_synced(),
+                "temp_c": health.get_cpu_temp_c(),
+            })
+            config.ensure_dirs()
+            path = config.VIDEOS_DIR / video["filename"]
+            try:
+                thumb = cv2.resize(bgr, (320, max(1, int(320 * h / w))), interpolation=cv2.INTER_AREA)
+                cv2.imwrite(str(config.THUMBS_DIR / video["thumb_filename"]), thumb,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            except Exception:
+                pass
+
+            try:
+                self._set_controls_safe({"FrameDurationLimits": _frame_limits(rec_fps)})
+                self._sensor_fps = rec_fps
+                encoder = H264Encoder(bitrate=int(preset["bitrate"]), repeat=True)
+                output = FfmpegOutput(str(path), audio=False)
+                self._picam.start_encoder(encoder, output, name=self._preview_stream)
+            except Exception as exc:
+                db.finish_video(video["id"], 0, 0, "failed")
+                self._discard(path)
+                self._set_controls_safe({"FrameDurationLimits": _frame_limits(self._target_preview_fps())})
+                msg = str(exc)
+                if "ffmpeg" in msg.lower() or isinstance(exc, FileNotFoundError):
+                    msg = "ffmpeg is not installed. Install it with: sudo apt install -y ffmpeg"
+                raise RuntimeError(f"Could not start recording: {msg}")
+
+            self._recording = True
+            self._rec_video = video
+            self._rec_started = time.time()
+            self._rec_path = path
+            log.info("Recording started: %s (%sx%s @ %s fps)", video["display_name"], w, h, rec_fps)
+            return {"id": video["id"], "name": video["display_name"]}
+
+    def stop_recording(self, reason: str = "") -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._stop_recording_locked(reason)
+
+    def _stop_recording_locked(self, reason: str = "") -> Optional[Dict[str, Any]]:
+        if not self._recording:
+            return None
+        video = self._rec_video
+        path = self._rec_path
+        duration = time.time() - self._rec_started
+        self._recording = False
+        self._rec_video = None
+        self._rec_path = None
+        try:
+            self._picam.stop_encoder()
+        except Exception as exc:
+            log.warning("stop_encoder failed: %s", exc)
+        try:
+            self._set_controls_safe({"FrameDurationLimits": _frame_limits(self._target_preview_fps())})
+            self._sensor_fps = self._target_preview_fps()
+        except Exception:
+            pass
+        size = path.stat().st_size if path is not None and path.exists() else 0
+        status = "ready" if size > 0 else "failed"
+        saved = db.finish_video(video["id"], size, duration, status) if video else None
+        log.info("Recording stopped (%s): %s, %.1fs, %s bytes", reason or "user", video and video["display_name"],
+                 duration, size)
+        self._last_activity_ts = time.time()
+        return saved
 
     def mjpeg_generator(self) -> Generator[bytes, None, None]:
         """Yield shared MJPEG frames from the single camera producer."""
@@ -425,6 +768,10 @@ class CameraEngine:
     def shutdown(self) -> None:
         self._running = False
         with self._lock:
+            try:
+                self._stop_recording_locked("shutdown")  # finalize the MP4 so it stays playable
+            except Exception:
+                pass
             self._safe_close_camera()
 
     # ---- Internal camera helpers ----
@@ -450,6 +797,8 @@ class CameraEngine:
         self._has_af = "AfMode" in self._picam.camera_controls
 
     def _safe_stop_camera(self) -> None:
+        if self._recording:
+            self._stop_recording_locked("camera stopped")
         if self._picam is not None and self._current_cam_mode is not None:
             try:
                 self._picam.stop()
@@ -467,7 +816,7 @@ class CameraEngine:
             self._picam = None
 
     def _full_fov_controls(self) -> Dict[str, Any]:
-        """ScalerCrop covering the whole sensor so preview and still share one field of view."""
+        """ScalerCrop covering the whole sensor so every configuration shares one field of view."""
         try:
             mx = self._picam.camera_controls["ScalerCrop"][1]
             return {"ScalerCrop": tuple(int(v) for v in mx)}
@@ -481,7 +830,7 @@ class CameraEngine:
 
     def _set_controls_safe(self, ctrl: Dict[str, Any]) -> None:
         """Apply controls together; if the batch is rejected, apply them one by one."""
-        if not ctrl:
+        if not ctrl or self._picam is None:
             return
         try:
             self._picam.set_controls(ctrl)
@@ -494,31 +843,121 @@ class CameraEngine:
             except Exception:
                 log.debug("Control %s was rejected by the camera.", key)
 
-    def _run_fast_af_locked(self) -> Optional[float]:
-        """Run one-shot autofocus in a small 4:3 full-FOV mode (about 0.6 s) and return the lens position."""
+    def _effective_camera_res(self) -> str:
+        return "720p" if self._thermal_throttled else self._camera_res
+
+    def _run_preset(self) -> Dict[str, Any]:
+        if self._device_mode == "camera":
+            return CAMERA_PRESETS[self._effective_camera_res()]
+        return SCANNER_VIEW
+
+    def _record_label(self) -> str:
+        return self._effective_camera_res() if self._device_mode == "camera" else "scan"
+
+    def _target_preview_fps(self) -> float:
+        base = float(self._run_preset()["preview_fps"])
+        if self._recording:
+            base = min(base, float(config.RECORD_PREVIEW_FPS))
+        if self._thermal_throttled:
+            base = max(2.0, base / 2.0)
+        return base
+
+    def _run_config_tag(self) -> str:
+        if self._device_mode == "camera":
+            return f"cam:{self._effective_camera_res()}"
+        if self._unified_ok:
+            return f"scan:{self._scanner_res}"
+        return "legacy"
+
+    def _ensure_run_config(self) -> None:
+        """Make sure the camera runs the configuration for the current device mode."""
+        tag = self._run_config_tag()
+        if self._current_cam_mode == tag:
+            return
+        if self._recording:
+            return  # never reconfigure under an active recording
         self._ensure_picam_open()
-        if not self._has_af:
-            return None
-        if self._current_cam_mode is None or not self._current_cam_mode.startswith("stream:"):
-            self._safe_stop_camera()
-            preset = STREAM_PRESETS["480p"]
+        self._safe_stop_camera()
+        fps = self._target_preview_fps()
+        controls = {"FrameDurationLimits": _frame_limits(fps)}
+
+        if self._device_mode == "camera":
+            p = CAMERA_PRESETS[self._effective_camera_res()]
             cfg = self._picam.create_video_configuration(
-                main={"size": preset["size"], "format": "RGB888"}
+                main={"size": p["size"], "format": "YUV420"}, buffer_count=4, controls=controls
             )
-            self._picam.configure(cfg)
-            self._set_controls_safe(self._full_fov_controls())
-            self._picam.start()
-            self._current_cam_mode = "stream:480p"
-            time.sleep(0.2)
+            self._preview_stream, self._preview_fmt = "main", "YUV420"
+        elif self._unified_ok:
+            size = CAPTURE_PRESETS[self._scanner_res]["size"]
+            cfg = self._picam.create_video_configuration(
+                main={"size": size, "format": "YUV420"},
+                lores={"size": SCANNER_VIEW["size"], "format": "YUV420"},
+                buffer_count=2,
+                controls=controls,
+            )
+            self._preview_stream, self._preview_fmt = "lores", "YUV420"
+        else:
+            cfg = self._picam.create_video_configuration(
+                main={"size": (640, 480), "format": "RGB888"}, controls=controls
+            )
+            self._preview_stream, self._preview_fmt = "main", "BGR"
+
+        self._picam.configure(cfg)
+        applied = self._picam.camera_config or cfg
+        self._main_size = tuple(applied["main"]["size"])
+        stream_cfg = applied.get(self._preview_stream) or applied["main"]
+        self._preview_size = tuple(stream_cfg["size"])
+
+        ctrl: Dict[str, Any] = dict(self._full_fov_controls())
+        if self._device_mode == "scanner" and self._unified_ok:
+            # Same exposure behaviour for the live view and the capture
+            ctrl["ExposureValue"] = float(config.EXPOSURE_BIAS_EV)
+            if config.STILL_SHORT_EXPOSURE and libcamera_controls is not None:
+                try:
+                    ctrl["AeExposureMode"] = libcamera_controls.AeExposureModeEnum.Short
+                except Exception:
+                    pass
+        self._set_controls_safe(ctrl)
+        self._picam.start()
+        self._current_cam_mode = tag
+        self._sensor_fps = fps
+
+        if self._has_af:
+            lens = self._lens_by_mode.get(self._device_mode)
+            if lens is not None:
+                self._set_controls_safe({"AfMode": 0, "LensPosition": float(lens)})
+            else:
+                self._autofocus_cycle_locked()
+
+    def _autofocus_cycle_locked(self) -> Optional[float]:
+        """One-shot autofocus on the running configuration, then hold the lens position."""
+        if not self._has_af or self._picam is None:
+            return None
         try:
             self._picam.autofocus_cycle()
             md = self._picam.capture_metadata()
             lens = md.get("LensPosition")
             if lens is not None:
                 self._last_lens_pos = float(lens)
-            return self._last_lens_pos
-        except Exception:
-            return self._last_lens_pos
+                self._lens_by_mode[self._device_mode] = float(lens)
+            if self._lens_by_mode.get(self._device_mode) is not None:
+                self._set_controls_safe({"AfMode": 0, "LensPosition": float(self._lens_by_mode[self._device_mode])})
+        except Exception as exc:
+            log.debug("Autofocus cycle failed: %s", exc)
+        return self._lens_by_mode.get(self._device_mode)
+
+    def _read_preview(self) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Return (BGR frame, grayscale Y plane or None) of the running preview stream."""
+        req = self._picam.capture_request()
+        try:
+            arr = req.make_array(self._preview_stream)
+        finally:
+            req.release()
+        w, h = self._preview_size
+        if self._preview_fmt == "YUV420":
+            y = arr[:h, :w]
+            return yuv420_to_bgr(arr, w, h), y
+        return arr, None
 
     def _update_thermal_guard(self) -> None:
         temp_c = health.get_cpu_temp_c()
@@ -529,27 +968,6 @@ class CameraEngine:
                 self._thermal_throttled = True
             elif self._thermal_throttled and temp_c <= config.TEMP_RECOVER_C:
                 self._thermal_throttled = False
-
-    def _ensure_stream_mode(self, quality: str) -> None:
-        target_tag = f"stream:{quality}"
-        if self._current_cam_mode == target_tag:
-            return
-        preset = STREAM_PRESETS[quality]
-        self._ensure_picam_open()
-        self._safe_stop_camera()
-        cfg = self._picam.create_video_configuration(
-            main={"size": preset["size"], "format": "RGB888"}
-        )
-        self._picam.configure(cfg)
-        ctrl: Dict[str, Any] = {}
-        if preset.get("full_fov"):
-            ctrl.update(self._full_fov_controls())
-        if self._has_af and self._last_lens_pos is not None:
-            ctrl["AfMode"] = 0
-            ctrl["LensPosition"] = float(self._last_lens_pos)
-        self._set_controls_safe(ctrl)
-        self._picam.start()
-        self._current_cam_mode = target_tag
 
     def _ensure_standby_mode(self) -> None:
         if self._current_cam_mode == "standby":
@@ -585,6 +1003,8 @@ class CameraEngine:
         last_thermal_check = 0.0
         last_seen_persist = 0.0
         motion_check_counter = 0
+        fps_window_start = time.time()
+        fps_window_frames = 0
 
         while self._running:
             if not PICAMERA2_AVAILABLE:
@@ -607,21 +1027,32 @@ class CameraEngine:
                     time.sleep(0.05)
                     continue
                 state = self._state
-                quality = "360p" if self._thermal_throttled else self._stream_quality
                 rotation = self._rotation
                 timeout_sec = self._sleep_timeout_sec
                 sensitivity = self._motion_sensitivity
                 manual_stopped = self._manual_stopped
+                recording = self._recording
+
+                # Recording guards: time limit and storage
+                if recording:
+                    if time.time() - self._rec_started >= config.RECORD_MAX_MIN * 60:
+                        self._stop_recording_locked("time limit")
+                        recording = False
+                    elif not health.get_disk_status()["can_save"]:
+                        self._last_error = "Recording stopped: storage almost full."
+                        self._stop_recording_locked("storage full")
+                        recording = False
 
             try:
-                if state == "deep_idle":
+                if state == "deep_idle" and not recording:
                     with self._lock:
                         if self._current_cam_mode is not None:
                             self._safe_stop_camera()
+                    self._fps_actual = 0.0
                     time.sleep(0.3)
                     continue
 
-                if state == "motion_standby":
+                if state == "motion_standby" and not recording:
                     t0 = time.time()
                     with self._lock:
                         if self._busy_capturing or self._state != "motion_standby":
@@ -650,37 +1081,38 @@ class CameraEngine:
                                 self._motion_streak = 0
                                 self._state = "active"
                                 self._prev_y = None
+                    self._fps_actual = 0.0
                     interval = 1.0 / max(0.5, config.MOTION_POLL_FPS)
                     rem = interval - (time.time() - t0)
                     if rem > 0:
                         time.sleep(rem)
                     continue
 
-                # state == 'active'
-                preset = STREAM_PRESETS[quality]
-                target_fps = 6 if self._thermal_throttled else preset["fps"]
-                min_dt = 1.0 / float(target_fps)
+                # state == 'active' (or recording, which keeps the camera awake)
                 t0 = time.time()
                 with self._lock:
-                    if self._busy_capturing or self._state != "active":
+                    if self._busy_capturing or (self._state != "active" and not self._recording):
                         continue
-                    self._ensure_stream_mode(quality)
-                    arr = self._picam.capture_array("main")
+                    self._ensure_run_config()
+                    target_fps = self._target_preview_fps()
+                    preset = self._run_preset()
+                    bgr, y_plane = self._read_preview()
+                min_dt = 1.0 / float(target_fps)
 
                 if rotation % 360 != 0:
-                    arr = _rotate_frame(arr, rotation)
+                    bgr = _rotate_frame(bgr, rotation)
 
-                # Periodic cheap motion check while active to drive auto-sleep timer
+                # Periodic cheap motion check drives the auto-sleep timer
                 motion_check_counter += 1
-                if motion_check_counter >= max(1, target_fps):
+                if motion_check_counter >= max(1, int(target_fps)):
                     motion_check_counter = 0
-                    tiny = cv2.resize(arr, (160, 120), interpolation=cv2.INTER_AREA)
-                    tiny_g = cv2.cvtColor(tiny, cv2.COLOR_RGB2GRAY)
+                    src = y_plane if y_plane is not None else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    tiny_g = cv2.resize(src, (160, 120), interpolation=cv2.INTER_AREA)
                     if self._check_motion_gray(tiny_g, sensitivity):
                         with self._lock:
                             self._last_motion_ts = time.time()
 
-                ok, enc = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), preset["jpeg_q"]])
+                ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(preset["jpeg_q"])])
                 if ok:
                     jpg = enc.tobytes()
                     with self._frame_cond:
@@ -688,10 +1120,17 @@ class CameraEngine:
                         self._frame_seq += 1
                         self._frame_cond.notify_all()
 
-                # Auto-enter motion standby after inactivity timeout
+                fps_window_frames += 1
+                t_now = time.time()
+                if t_now - fps_window_start >= 3.0:
+                    self._fps_actual = fps_window_frames / (t_now - fps_window_start)
+                    fps_window_start = t_now
+                    fps_window_frames = 0
+
+                # Auto-enter motion standby after inactivity timeout (never while recording)
                 with self._lock:
                     idle_for = time.time() - max(self._last_motion_ts, self._last_activity_ts)
-                    if not manual_stopped and idle_for >= timeout_sec:
+                    if not self._recording and not manual_stopped and idle_for >= timeout_sec:
                         self._prev_y = None
                         self._motion_streak = 0
                         self._standby_since = time.time()
@@ -703,5 +1142,6 @@ class CameraEngine:
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)
+                    log.error("Camera loop error: %s", exc)
                     self._safe_stop_camera()
                 time.sleep(1.0)

@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -63,6 +64,25 @@ def init_db() -> None:
                     throttled TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filename TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    thumb_filename TEXT,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    fps REAL,
+                    resolution_label TEXT NOT NULL,
+                    source_mode TEXT NOT NULL,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'recording',
+                    recorded_by TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    time_synced INTEGER NOT NULL DEFAULT 1,
+                    temp_c REAL
+                );
+
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -91,6 +111,9 @@ def init_db() -> None:
 
             defaults = {
                 "stream_quality": config.DEFAULT_STREAM_QUALITY,
+                "device_mode": config.DEFAULT_DEVICE_MODE,
+                "camera_res": config.DEFAULT_CAMERA_RES,
+                "camera_snap_quality": config.DEFAULT_CAMERA_SNAP,
                 "capture_quality": config.DEFAULT_CAPTURE_QUALITY,
                 "capture_mode": config.DEFAULT_CAPTURE_MODE,
                 "auto_crop": "1" if config.DEFAULT_AUTO_CROP else "0",
@@ -138,6 +161,9 @@ def get_settings() -> Dict[str, Any]:
 
     return {
         "stream_quality": raw.get("stream_quality", config.DEFAULT_STREAM_QUALITY),
+        "device_mode": raw.get("device_mode", config.DEFAULT_DEVICE_MODE),
+        "camera_res": raw.get("camera_res", config.DEFAULT_CAMERA_RES),
+        "camera_snap_quality": raw.get("camera_snap_quality", config.DEFAULT_CAMERA_SNAP),
         "capture_quality": raw.get("capture_quality", config.DEFAULT_CAPTURE_QUALITY),
         "capture_mode": raw.get("capture_mode", config.DEFAULT_CAPTURE_MODE),
         "auto_crop": raw.get("auto_crop", "1") == "1",
@@ -511,3 +537,120 @@ def _row_to_image(r: sqlite3.Row) -> Dict[str, Any]:
         "throttled": r["throttled"],
         "rev": int(r["rev"]) if "rev" in r.keys() else 0,
     }
+
+
+# ---- Videos ----
+
+def _row_to_video(r: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": int(r["id"]),
+        "filename": r["filename"],
+        "display_name": r["display_name"],
+        "thumb_filename": r["thumb_filename"],
+        "width": int(r["width"]),
+        "height": int(r["height"]),
+        "fps": r["fps"],
+        "resolution_label": r["resolution_label"],
+        "source_mode": r["source_mode"],
+        "duration_sec": float(r["duration_sec"] or 0),
+        "size_bytes": int(r["size_bytes"] or 0),
+        "status": r["status"],
+        "recorded_by": r["recorded_by"],
+        "recorded_at": r["recorded_at"],
+        "time_synced": bool(r["time_synced"]),
+        "temp_c": r["temp_c"],
+    }
+
+
+def reserve_video(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Create the row for a recording that is starting; the file name embeds the row id."""
+    with _db_lock:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO videos (filename, display_name, width, height, fps, resolution_label,
+                    source_mode, status, recorded_by, recorded_at, time_synced, temp_c)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'recording', ?, ?, ?, ?)
+                """,
+                (
+                    "pending-%s" % time.time_ns(), "pending", meta["width"], meta["height"], meta.get("fps"),
+                    meta["resolution_label"], meta["source_mode"], meta["recorded_by"],
+                    meta["recorded_at"], 1 if meta.get("time_synced", True) else 0, meta.get("temp_c"),
+                ),
+            )
+            vid = int(cur.lastrowid)
+            display = f"{meta['resolution_label']}-VID-{vid}"
+            conn.execute(
+                "UPDATE videos SET filename = ?, display_name = ?, thumb_filename = ? WHERE id = ?",
+                (display + ".mp4", display, display + ".jpg", vid),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid,)).fetchone()
+            return _row_to_video(row)
+        finally:
+            conn.close()
+
+
+def finish_video(video_id: int, size_bytes: int, duration_sec: float, status: str = "ready") -> Optional[Dict[str, Any]]:
+    with _db_lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE videos SET size_bytes = ?, duration_sec = ?, status = ? WHERE id = ?",
+                (size_bytes, round(duration_sec, 1), status, video_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+            return _row_to_video(row) if row else None
+        finally:
+            conn.close()
+
+
+def fix_stale_videos() -> int:
+    """After a crash or power loss a recording row stays 'recording': mark it as incomplete."""
+    with _db_lock:
+        conn = _connect()
+        try:
+            cur = conn.execute("UPDATE videos SET status = 'incomplete' WHERE status = 'recording'")
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+
+def list_videos(limit: int = 300) -> List[Dict[str, Any]]:
+    with _db_lock:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM videos ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [_row_to_video(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_video(video_id: int) -> Optional[Dict[str, Any]]:
+    with _db_lock:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+            return _row_to_video(row) if row else None
+        finally:
+            conn.close()
+
+
+def delete_videos_by_ids(video_ids: List[int]) -> List[Dict[str, Any]]:
+    if not video_ids:
+        return []
+    ph = ",".join("?" for _ in video_ids)
+    with _db_lock:
+        conn = _connect()
+        try:
+            rows = conn.execute(f"SELECT * FROM videos WHERE id IN ({ph})", video_ids).fetchall()
+            deleted = [_row_to_video(r) for r in rows]
+            if deleted:
+                conn.execute(f"DELETE FROM videos WHERE id IN ({ph})", video_ids)
+                conn.commit()
+            return deleted
+        finally:
+            conn.close()

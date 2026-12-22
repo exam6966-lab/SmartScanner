@@ -25,12 +25,16 @@
         <span id="onlineText">Online</span>
       </span>
       <span id="sleepBadge" class="pill pill-neutral">Standby</span>
+      <div class="mode-switch" role="group" aria-label="Device mode">
+        <button id="modeScannerBtn" class="mode-btn active" title="Scanner: photograph documents (live view and capture share one setup)">Scanner</button>
+        <button id="modeCameraBtn" class="mode-btn" title="Camera: surveillance view at 720p or 1080p, photos and video">Camera</button>
+      </div>
     </div>
 
     <div class="topbar-right">
       <span id="batteryPill" class="pill pill-neutral battery-pill" title="Power and battery status">
         <span id="batteryIcon" class="battery-icon" aria-hidden="true"></span>
-        <span id="batteryText">AC only</span>
+        <span id="batteryText">Battery...</span>
       </span>
       <span id="tempPill" class="pill pill-neutral" title="CPU temperature">-- C</span>
       <button id="toggleSidebarBtn" class="btn btn-icon" title="Show/Hide Scans Gallery">
@@ -95,11 +99,13 @@
 
         <div id="shutterFlash" class="shutter-flash hidden"></div>
         <span id="fillChip" class="fill-chip hidden"></span>
+        <span id="recChip" class="rec-chip hidden"><i></i><b id="recTime">00:00</b></span>
 
         <div class="player-controls">
           <button id="fitToggleBtn" class="player-btn" title="Fill the screen or fit the whole frame">Fill</button>
-          <button id="guideBtn" class="player-btn" title="A4 framing guide">Guide: Portrait</button>
-          <button id="playerCaptureBtn" class="player-btn player-btn-capture" title="Capture">
+          <button id="guideBtn" class="player-btn scanner-only" title="A4 framing guide">Guide: Portrait</button>
+          <button id="playerRecordBtn" class="player-btn player-btn-rec" title="Start/stop video recording"><i></i><span>Rec</span></button>
+          <button id="playerCaptureBtn" class="player-btn player-btn-capture" title="Capture / photo">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="4"/>
               <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
@@ -130,33 +136,44 @@
             <option value="medium">Sens: Medium</option>
             <option value="high">Sens: High</option>
           </select>
-          <select id="streamQualitySelect" class="select" title="Live stream quality">
-            <option value="360p">Stream: 360p</option>
-            <option value="480p" selected>Stream: 480p</option>
-            <option value="720p">Stream: 720p (crops view)</option>
+          <select id="cameraResSelect" class="select camera-only" title="Camera view resolution (16:9, lower frame rate to save heat and power)">
+            <option value="720p">Camera: 720p</option>
+            <option value="1080p">Camera: 1080p</option>
           </select>
           <button id="refocusBtn" class="btn btn-secondary" title="Trigger autofocus">Autofocus</button>
           <button id="rotateBtn" class="btn btn-secondary" title="Rotate 90 degrees">Rotate <span id="rotLabel">0</span> deg</button>
         </div>
 
         <div class="control-group capture-group">
-          <select id="captureQualitySelect" class="select" title="Capture resolution">
+          <button id="recordBtn" class="btn btn-secondary btn-rec" title="Start/stop video recording"><i></i><span>Record</span></button>
+          <select id="snapQualitySelect" class="select camera-only" title="Camera photo resolution (max 8MP)">
+            <option value="5MP">Photo: 5MP</option>
+            <option value="8MP">Photo: 8MP</option>
+          </select>
+          <button id="snapshotBtn" class="btn btn-primary btn-capture camera-only" title="Take a photo">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
+            </svg>
+            <span>Photo</span>
+          </button>
+          <select id="captureQualitySelect" class="select scanner-only" title="Scanner resolution: the live view and the capture use the same one">
             <option value="5MP">5MP</option>
             <option value="8MP">8MP</option>
             <option value="10MP" selected>10MP (A4)</option>
             <option value="12MP">12MP</option>
           </select>
-          <select id="captureModeSelect" class="select" title="Scan enhancement mode">
+          <select id="captureModeSelect" class="select scanner-only" title="Scan enhancement mode">
             <option value="original">Original</option>
             <option value="enhanced" selected>Enhanced Doc (gray)</option>
             <option value="enhanced_color">Enhanced Color</option>
             <option value="bw">B&amp;W Crisp</option>
           </select>
-          <label class="checkbox-pill" title="Auto-crop paper edges and fix perspective">
+          <label class="checkbox-pill scanner-only" title="Auto-crop paper edges and fix perspective">
             <input type="checkbox" id="autoCropChk" checked>
             <span>Auto-Crop</span>
           </label>
-          <button id="captureBtn" class="btn btn-primary btn-capture">
+          <button id="captureBtn" class="btn btn-primary btn-capture scanner-only">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="4"/>
               <path d="M4 7h3l2-2h6l2 2h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z"/>
@@ -198,8 +215,10 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <div class="sidebar-title">
-          <h2>Scans</h2>
-          <span id="scanCount" class="badge">0</span>
+          <div class="side-tabs" role="tablist">
+            <button id="sideTabPhotos" class="side-tab active" role="tab">Photos <span id="scanCount" class="badge">0</span></button>
+            <button id="sideTabVideos" class="side-tab" role="tab">Videos <span id="videoCount" class="badge">0</span></button>
+          </div>
         </div>
         <div class="sidebar-actions">
           <button id="selectAllBtn" class="btn btn-sm btn-ghost">Select All</button>
@@ -220,6 +239,9 @@
 
       <div id="galleryList" class="gallery-list">
         <div class="empty-state">No scans yet. Capture an A4 page to see it here.</div>
+      </div>
+      <div id="videoList" class="gallery-list hidden">
+        <div class="empty-state">No videos yet. Press Record to start.</div>
       </div>
     </aside>
   </div>
@@ -256,6 +278,24 @@
         </button>
       </div>
       <div id="previewMeta" class="preview-meta"></div>
+    </div>
+  </div>
+
+  <!-- Video player -->
+  <div id="videoModal" class="modal viewer hidden">
+    <div class="viewer-panel">
+      <div class="viewer-top">
+        <div class="viewer-title"><h3 id="videoTitle">Video</h3></div>
+        <div class="row-gap">
+          <a id="videoDownloadBtn" class="btn btn-primary btn-sm" download>Download</a>
+          <button id="videoDeleteBtn" class="btn btn-danger btn-sm">Delete</button>
+          <button id="videoCloseBtn" class="btn btn-sm">Close</button>
+        </div>
+      </div>
+      <div class="viewer-stage video-stage">
+        <video id="videoPlayer" controls playsinline preload="metadata"></video>
+      </div>
+      <div id="videoMeta" class="preview-meta"></div>
     </div>
   </div>
 

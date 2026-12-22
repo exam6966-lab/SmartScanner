@@ -155,7 +155,22 @@ else
   echo "  INFO: no physical shutdown button configured (optional, see docs/HARDWARE.md)"
 fi
 
-echo "[11] English-only repository check (code, config, docs):"
+echo "[11] Video recording (ffmpeg and hardware H.264 encoder):"
+if command -v ffmpeg >/dev/null 2>&1; then
+  echo "  OK: ffmpeg installed ($(ffmpeg -version 2>/dev/null | head -n1 | cut -d' ' -f1-3))"
+else
+  echo "  FAIL: ffmpeg is missing, recording cannot start (run: sudo apt install -y ffmpeg)"
+  FAIL=1
+fi
+if ls /dev/video1[0-9] >/dev/null 2>&1; then
+  echo "  OK: V4L2 codec devices present (hardware H.264 encoder)"
+else
+  echo "  WARN: no /dev/video1x codec device found (hardware H.264 encoder unavailable)"
+fi
+VID_DIR="${APP_DIR}/data/videos"
+[ -d "$VID_DIR" ] && echo "  INFO: $(ls "$VID_DIR" 2>/dev/null | wc -l) video file(s), $(du -sh "$VID_DIR" 2>/dev/null | cut -f1) used"
+
+echo "[12] English-only repository check (code, config, docs):"
 python3 - "$APP_DIR" <<'PYEOF'
 import os, re, sys
 root = sys.argv[1]

@@ -44,3 +44,31 @@ inside the visible part of the frame, so anything inside the guide is guaranteed
 The switch next to Start/Stop Stream decides what Stop Stream does: **On** = Standby (320x240 Y-plane at 1-2 fps,
 wakes after several consecutive moving frames and ignores uniform lighting jumps), **Off** = Deep Idle (camera fully stopped,
 only Start Stream or Capture wakes it). It applies immediately, also while stopped. Default: Off.
+
+## Device modes (v1.2)
+
+| | Scanner | Camera |
+|---|---|---|
+| Camera configuration | `main` = capture size (YUV420), `lores` = 1280x960 live view, 2 buffers | `main` = 1280x720 or 1920x1080 (YUV420), 4 buffers |
+| Live view source | `lores` (ISP downscale of the same frame) | `main` |
+| Photo | full-resolution frame of the running configuration (no mode switch) | 5MP or 8MP via a short still mode, or the current frame while recording |
+| Frame rate | sensor limited to ~6 fps (4 fps while recording preview) | 10 fps (720p) / 6 fps (1080p) view; sensor 20 / 15 fps while recording |
+| Recording | H.264 from `lores` (1280x960 @ 10 fps) | H.264 from `main` (720p 3 Mbit/s, 1080p 5 Mbit/s) |
+
+Why the live view and the capture match: both come from the same request of the same configuration, so they share the sensor mode, field of view, exposure, white balance and focus. If that configuration cannot be allocated (not enough CMA/RAM) the engine falls back for the session to the older "stop preview, take a still" capture and logs the reason.
+
+Thermal guard: at `TEMP_CRIT_C` the Camera view drops to 720p and all frame rates halve; recovery at `TEMP_RECOVER_C`.
+
+Frame rates and bitrates are constants in `camera_engine.py`, adjustable by the variables `CAM_720_PREVIEW_FPS`, `CAM_1080_RECORD_FPS`, `SCANNER_PREVIEW_FPS` and so on in `config.env`.
+
+## Measuring heat, power and resources
+
+`benchmark.py` drives the real camera engine through 11 scenarios (idle, standby, camera 720p/1080p view and recording, scanner 5/8/10MP view, scanner recording, scan burst) and records temperature, throttle flags, CPU, free RAM, frame rate and battery current. Run it with the service stopped:
+
+```
+sudo systemctl stop smartscanner
+./venv/bin/python benchmark.py --secs 120
+sudo systemctl start smartscanner
+```
+
+Results are in `~/smartscanner-benchmark/<timestamp>/` (`summary.md`, `summary.json`, `samples.csv`). Battery current and runtime estimates need a readable PiSugar; without it those columns show `n/a`.

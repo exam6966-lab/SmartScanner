@@ -171,7 +171,7 @@ def index_page():
         user=user,
         version=config.APP_VERSION,
         max_users=config.MAX_USERS,
-        stream_presets=camera_engine.STREAM_PRESETS,
+        camera_presets=camera_engine.CAMERA_PRESETS,
         capture_presets=camera_engine.CAPTURE_PRESETS,
     )
 
@@ -310,19 +310,156 @@ def api_stream_start():
 @app.route("/api/stream/stop", methods=["POST"])
 @login_required
 def api_stream_stop():
-    new_state = cam.stop_stream()
+    try:
+        new_state = cam.stop_stream()
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
     return jsonify({"ok": True, "state": new_state, "camera": cam.get_status()})
 
 
 @app.route("/api/stream/quality", methods=["POST"])
 @login_required
 def api_stream_quality():
+    """Camera-mode resolution (720p or 1080p). Kept under the old URL for compatibility."""
     data = request.get_json(silent=True) or {}
     try:
-        q = cam.set_stream_quality(data.get("quality", "480p"))
+        q = cam.set_camera_resolution(data.get("quality", "720p"))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
     return jsonify({"ok": True, "quality": q, "camera": cam.get_status()})
+
+
+@app.route("/api/mode", methods=["POST"])
+@login_required
+def api_mode():
+    """Switch between Scanner and Camera mode."""
+    data = request.get_json(silent=True) or {}
+    try:
+        st = cam.set_device_mode(str(data.get("mode", "")))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True, "camera": st})
+
+
+@app.route("/api/scanner/resolution", methods=["POST"])
+@login_required
+def api_scanner_resolution():
+    """Scanner resolution: the live view and the capture share it."""
+    data = request.get_json(silent=True) or {}
+    try:
+        q = cam.set_scanner_resolution(str(data.get("quality", "")))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify({"ok": True, "quality": q, "camera": cam.get_status()})
+
+
+@app.route("/api/snapshot", methods=["POST"])
+@login_required
+def api_snapshot():
+    """Camera-mode photo (5MP / 8MP)."""
+    user = _current_user()
+    data = request.get_json(silent=True) or {}
+    quality = data.get("quality")
+    if quality in camera_engine.CAMERA_SNAP_QUALITIES:
+        cam.set_camera_snapshot_quality(quality)
+    try:
+        saved = cam.capture_snapshot(quality, user["username"])
+        return jsonify({"ok": True, "image": saved}), 201
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        return jsonify({"error": f"Photo failed: {exc}"}), 500
+
+
+@app.route("/api/record/start", methods=["POST"])
+@login_required
+def api_record_start():
+    user = _current_user()
+    try:
+        info = cam.start_recording(user["username"])
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        return jsonify({"error": f"Recording failed: {exc}"}), 500
+    return jsonify({"ok": True, "recording": info, "camera": cam.get_status()})
+
+
+@app.route("/api/record/stop", methods=["POST"])
+@login_required
+def api_record_stop():
+    saved = cam.stop_recording()
+    return jsonify({"ok": True, "video": saved, "camera": cam.get_status(), "disk": health.get_disk_status()})
+
+
+# ---- Videos API ----
+
+@app.route("/api/videos")
+@login_required
+def api_list_videos():
+    return jsonify({"videos": db.list_videos(), "disk": health.get_disk_status()})
+
+
+@app.route("/api/videos/<int:video_id>/file")
+@login_required
+def api_video_file(video_id: int):
+    v = db.get_video(video_id)
+    if not v:
+        abort(404)
+    # conditional=True gives HTTP range support so the browser can seek
+    return send_from_directory(str(config.VIDEOS_DIR), v["filename"], mimetype="video/mp4", conditional=True)
+
+
+@app.route("/api/videos/<int:video_id>/thumb")
+@login_required
+def api_video_thumb(video_id: int):
+    v = db.get_video(video_id)
+    if not v or not v["thumb_filename"]:
+        abort(404)
+    return _send_image(config.THUMBS_DIR, v["thumb_filename"])
+
+
+@app.route("/api/videos/<int:video_id>/download")
+@login_required
+def api_video_download(video_id: int):
+    v = db.get_video(video_id)
+    if not v:
+        abort(404)
+    return send_from_directory(
+        str(config.VIDEOS_DIR), v["filename"], mimetype="video/mp4",
+        as_attachment=True, download_name=v["filename"],
+    )
+
+
+@app.route("/api/videos/delete", methods=["POST"])
+@login_required
+def api_delete_videos():
+    data = request.get_json(silent=True) or {}
+    try:
+        ids = [int(x) for x in (data.get("ids") or [])]
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid video ID list."}), 400
+    if not ids:
+        return jsonify({"error": "No videos selected."}), 400
+    st = cam.get_status().get("recording")
+    if st and st["id"] in ids:
+        return jsonify({"error": "Cannot delete a video that is being recorded."}), 409
+    deleted = db.delete_videos_by_ids(ids)
+    for item in deleted:
+        for path in (config.VIDEOS_DIR / item["filename"], config.THUMBS_DIR / (item["thumb_filename"] or "")):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+    return jsonify({"ok": True, "deleted_count": len(deleted), "disk": health.get_disk_status()})
 
 
 @app.route("/api/motion-wake", methods=["POST"])

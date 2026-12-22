@@ -41,6 +41,13 @@ Handheld **A4 Document Scanner** and **Live Monitor** designed specifically for 
 
 ---
 
+## Modes, recording and benchmarks
+
+- **Scanner mode:** live view and capture share one camera configuration at the chosen resolution (5/8/10/12MP), so the framing in the preview is what you get.
+- **Camera mode:** 720p or 1080p surveillance view, 5MP/8MP photos, Smart Standby with Motion Wake (Wi-Fi stays connected).
+- **Recording:** manual, in both modes (needs `ffmpeg`, installed by `install.sh`). Files are in `data/videos/` and appear in the Videos tab.
+- **Measure heat, power and resources:** stop the service, run `./venv/bin/python benchmark.py`, then start the service again. See `docs/ARCHITECTURE.md`.
+
 ## Single-Step Installation
 
 ```bash

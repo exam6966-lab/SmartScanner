@@ -941,3 +941,72 @@ input:focus, .select:focus {
 .viewer-sep { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
 .viewer-zoom-label { min-width: 92px; }
 .viewer-panel .preview-meta { background: var(--surface); }
+
+/* ---- Device mode (Scanner / Camera) ---- */
+.mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.mode-btn {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 5px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mode-btn.active { background: var(--primary); color: #fff; }
+.mode-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+body.mode-scanner .camera-only { display: none !important; }
+body.mode-camera .scanner-only { display: none !important; }
+
+/* ---- Recording ---- */
+.rec-chip {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  background: rgba(15, 17, 21, 0.75);
+  border: 1px solid rgba(220, 38, 38, 0.7);
+  color: #fff;
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+.rec-chip i, .btn-rec i, .player-btn-rec i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ef4444;
+  display: inline-block;
+}
+.rec-chip i { animation: recblink 1s infinite; }
+.btn-rec { display: inline-flex; align-items: center; gap: 6px; }
+.btn-rec.recording, .player-btn-rec.recording { background: var(--danger); color: #fff; border-color: var(--danger); }
+.btn-rec.recording i, .player-btn-rec.recording i { background: #fff; border-radius: 2px; }
+.player-btn-rec { display: inline-flex; align-items: center; gap: 6px; }
+@keyframes recblink { 50% { opacity: 0.25; } }
+
+/* ---- Sidebar tabs and video cards ---- */
+.side-tabs { display: flex; gap: 4px; }
+.side-tab {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 4px 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.side-tab.active { color: var(--text); border-bottom-color: var(--primary); }
+.video-stage { background: #000; }
+.video-stage video { width: 100%; height: 100%; max-height: 100%; background: #000; }
+.scan-tag.bad { background: rgba(220, 38, 38, 0.2); color: #fca5a5; }

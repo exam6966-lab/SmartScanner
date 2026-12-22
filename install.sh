@@ -27,7 +27,7 @@ echo "[1/8] Checking system packages..."
 apt-get update -y
 apt-get install -y --no-install-recommends \
   python3-venv python3-pip python3-opencv python3-numpy python3-picamera2 \
-  network-manager i2c-tools git curl avahi-daemon
+  network-manager i2c-tools git curl avahi-daemon ffmpeg
 
 echo "[2/8] Checking user groups (video, i2c, netdev)..."
 for grp in video i2c netdev; do

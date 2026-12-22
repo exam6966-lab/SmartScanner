@@ -62,6 +62,7 @@ MAX_USERS = _get_int("MAX_USERS", 5)
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
 SCANS_DIR = DATA_DIR / "scans"
 THUMBS_DIR = DATA_DIR / "thumbs"
+VIDEOS_DIR = DATA_DIR / "videos"
 DB_PATH = DATA_DIR / "smartscanner.db"
 SECRET_PATH = DATA_DIR / "flask.secret"
 CONFIG_FILE = _cfg_dir / "config.env"
@@ -72,11 +73,28 @@ STORAGE_MIN_FREE_GB = _get_float("STORAGE_MIN_FREE_GB", 2.0)
 AUTO_PRUNE_DEFAULT = _get_bool("AUTO_PRUNE_DEFAULT", False)
 
 DEFAULT_STREAM_QUALITY = os.environ.get("DEFAULT_STREAM_QUALITY", "480p")
+DEFAULT_DEVICE_MODE = os.environ.get("DEFAULT_DEVICE_MODE", "scanner")
+DEFAULT_CAMERA_RES = os.environ.get("DEFAULT_CAMERA_RES", "720p")
+DEFAULT_CAMERA_SNAP = os.environ.get("DEFAULT_CAMERA_SNAP", "5MP")
 DEFAULT_CAPTURE_QUALITY = os.environ.get("DEFAULT_CAPTURE_QUALITY", "10MP")
 DEFAULT_CAPTURE_MODE = os.environ.get("DEFAULT_CAPTURE_MODE", "enhanced")
 DEFAULT_AUTO_CROP = _get_bool("DEFAULT_AUTO_CROP", True)
 DEFAULT_ROTATION = _get_int("DEFAULT_ROTATION", 0)
 MIN_MEM_MB_12MP = _get_int("MIN_MEM_MB_12MP", 140)
+# Video recording (manual) and live-preview pacing
+RECORD_MAX_MIN = _get_int("RECORD_MAX_MIN", 30)
+RECORD_PREVIEW_FPS = _get_float("RECORD_PREVIEW_FPS", 4.0)
+SCANNER_PREVIEW_W = _get_int("SCANNER_PREVIEW_W", 1280)
+SCANNER_PREVIEW_H = _get_int("SCANNER_PREVIEW_H", 960)
+SCANNER_PREVIEW_FPS = _get_float("SCANNER_PREVIEW_FPS", 6.0)
+SCANNER_RECORD_FPS = _get_float("SCANNER_RECORD_FPS", 10.0)
+CAM_720_PREVIEW_FPS = _get_float("CAM_720_PREVIEW_FPS", 10.0)
+CAM_720_RECORD_FPS = _get_float("CAM_720_RECORD_FPS", 20.0)
+CAM_1080_PREVIEW_FPS = _get_float("CAM_1080_PREVIEW_FPS", 6.0)
+CAM_1080_RECORD_FPS = _get_float("CAM_1080_RECORD_FPS", 15.0)
+# Set to 0 to force the old "switch to still mode" capture path in Scanner mode
+SCANNER_UNIFIED = _get_bool("SCANNER_UNIFIED", True)
+
 BLUR_THRESHOLD = _get_float("BLUR_THRESHOLD", 45.0)
 AF_SETTLE_SEC = _get_float("AF_SETTLE_SEC", 0.6)
 # Frames discarded after the still mode starts so auto-exposure and white balance can converge
@@ -146,3 +164,4 @@ def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     SCANS_DIR.mkdir(parents=True, exist_ok=True)
     THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
